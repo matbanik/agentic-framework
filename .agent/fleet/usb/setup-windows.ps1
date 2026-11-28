@@ -889,6 +889,60 @@ function Write-Summary($Record, [string]$Path) {
     } else {
         Write-Host "Not every step worked. The record is in $Path; the hub's agent reads it. The hub did not get it ($detail)."
     }
+    Write-Banner $Record $Path
+}
+
+# The hub key's fingerprint as ssh-keygen -l prints it, so the person at the member can compare it with the hub's.
+# A missing or broken hub.pub gives 'unknown', never a throw: the banner must still print.
+function Get-HubKeyFingerprint([string]$HubPub) {
+    try {
+        $line = ([IO.File]::ReadAllText($HubPub)).Trim()
+        $body = [Convert]::FromBase64String(($line -split '\s+')[1])
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            return 'SHA256:' + [Convert]::ToBase64String($sha.ComputeHash($body)).TrimEnd('=')
+        } finally {
+            $sha.Dispose()
+        }
+    } catch {
+        return "unknown (hub.pub: $($_.Exception.Message))"
+    }
+}
+
+# What this run changed: each step that ended ok with a detail that is not all 'already'. The steps that report
+# who or what rather than a change (elevate, account, admin_rights, host_key) are left out.
+function Get-ChangeLine($Record) {
+    $skip = @('elevate', 'account', 'admin_rights', 'host_key')
+    $changes = foreach ($step in @($Record.steps)) {
+        $detail = [string]$step.detail
+        if ($step.status -ne 'ok' -or $skip -contains $step.step -or -not $detail.Trim()) { continue }
+        $parts = @($detail -split ',' | Where-Object { $_.Trim() })
+        if (@($parts | Where-Object { $_ -notmatch 'already' }).Count) { "$($step.step) ($detail)" }
+    }
+    if (@($changes).Count) { return 'Changes: ' + (@($changes) -join ', ') }
+    return 'Changes: none, everything was already set up'
+}
+
+# The last lines of every run, so that a member's window says plainly whether setup worked. On a failure the
+# record is still on the drive, because the kit writes it at each step.
+function Write-Banner($Record, [string]$Path) {
+    Write-Host ''
+    if ($Record.ok) {
+        Write-Host "SETUP COMPLETE $([char]0x2014) wrote $Path"
+        $hubPub = Join-Path (Split-Path (Split-Path $Path)) 'hub.pub'
+        Write-Host "Hub key fingerprint: $(Get-HubKeyFingerprint $hubPub)"
+        Write-Host (Get-ChangeLine $Record)
+        return
+    }
+    $ids = @(Get-SetupSteps | ForEach-Object Id)
+    $failed = @($Record.steps | Where-Object { $_.status -eq 'failed' }) | Select-Object -First 1
+    if ($failed) {
+        $number = [array]::IndexOf($ids, [string]$failed.step) + 1
+        $where = "step $number ($($failed.step)): $($failed.detail)"
+    } else {
+        $where = 'the end: the record says not ok, with no failed step'
+    }
+    Write-Host "SETUP FAILED at $where. The record of this run is in $Path. Fix this and run it again; repeating is safe."
 }
 
 # The entry point. With administrator rights it runs the steps; without them it makes the run id, writes the first
@@ -963,8 +1017,20 @@ function Start-Setup {
     return [pscustomobject]@{ ok = [bool]$record.ok; path = $path; record = $record }
 }
 
+# Runs the setup and returns the exit code. An error that escapes Start-Setup still ends with a SETUP FAILED line and
+# exit 1, never a silent close of the window.
+function Invoke-Main($Usb, $RunId, $ForUser, $ComputerName, $Self) {
+    try {
+        $result = Start-Setup -Usb $Usb -RunId $RunId -ForUser $ForUser -ComputerName $ComputerName -Self $Self
+        if ($result -and $result.ok) { return 0 }
+        return 1
+    } catch {
+        Write-Host "SETUP FAILED at start: $($_.Exception.Message). Fix this and run it again; repeating is safe."
+        return 1
+    }
+}
+
 if ($LibraryOnly) { return }
 
 $ErrorActionPreference = 'Stop'
-$result = Start-Setup -Usb $PSScriptRoot -RunId $RunId -ForUser $ForUser -ComputerName $env:COMPUTERNAME -Self $PSCommandPath
-exit $(if ($result.ok) { 0 } else { 1 })
+exit (Invoke-Main -Usb $PSScriptRoot -RunId $RunId -ForUser $ForUser -ComputerName $env:COMPUTERNAME -Self $PSCommandPath)

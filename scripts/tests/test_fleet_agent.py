@@ -1882,21 +1882,21 @@ def test_ac32_without_the_flag_no_rule_mentions_codex(agent_rig):
     assert codex_rules(agent_rig) == []
 
 
-def test_ac32_with_the_flag_exactly_the_two_rules(agent_rig):
+# P-4, widened 2026-11-28 by the human's direction "codex should not be run in sandbox it needs full access":
+# under the member's S4U task the Windows sandbox can't start pwsh, so a Claude job's call to Codex has full
+# access too. These two tests replace the ones that required the two sandboxed review modes.
+def test_ac32_with_the_flag_exactly_the_full_access_rule(agent_rig):
     agent_rig.run_member()
     assert agent_rig.start("--allow-codex").returncode == 0
     wrapper = f"{(agent_rig.home / 'kit').as_posix()}/tools/Invoke-CodexDispatch.ps1"
-    assert codex_rules(agent_rig) == [
-        f"Bash(pwsh -NoProfile -File {wrapper} -Mode ReviewReadOnly:*)",
-        f"Bash(pwsh -NoProfile -File {wrapper} -Mode ReviewWorkspace:*)",
-    ]
+    assert codex_rules(agent_rig) == [f"Bash(pwsh -NoProfile -File {wrapper} -Mode FullAccess:*)"]
 
 
-def test_ac32_neither_rule_names_full_access_and_each_fits_the_credits_schema(agent_rig):
+def test_ac32_no_rule_names_a_sandboxed_mode_and_each_fits_the_credits_schema(agent_rig):
     agent_rig.run_member()
     assert agent_rig.start("--allow-codex").returncode == 0
     allowed = agent_rig.manifest()["launch"]["allowed_tools"]
-    assert not any("FullAccess" in t for t in allowed)
+    assert not any("ReviewReadOnly" in t or "ReviewWorkspace" in t for t in allowed)
     schema = json.loads((REPO / "core/.agent/skills/claude-credits/schemas/credits-run.v1.json").read_text(encoding="utf-8"))
     pattern = schema["properties"]["launch"]["properties"]["allowed_tools"]["items"]["pattern"]
     assert all(re.search(pattern, t) and "," not in t for t in allowed)
@@ -1906,7 +1906,7 @@ def test_ac32_the_flag_keeps_the_jobs_other_rules(agent_rig):
     agent_rig.run_member()
     assert agent_rig.start("--allow-codex", "--allowed-tool", "Bash(python step.py)").returncode == 0
     allowed = agent_rig.manifest()["launch"]["allowed_tools"]
-    assert "Bash(python step.py)" in allowed and "Write" in allowed and len(codex_rules(agent_rig)) == 2
+    assert "Bash(python step.py)" in allowed and "Write" in allowed and len(codex_rules(agent_rig)) == 1
 
 
 def test_ac32_forbidden_commands_are_unchanged():
@@ -2075,6 +2075,21 @@ def test_ac40_a_job_in_the_slot_can_ask_codex_with_a_prompt_file_in_that_slot(ki
         calls = kit.calls()
         assert [c["cli"] for c in calls] == ["codex"]
         assert same_folder(calls[0]["args"][calls[0]["args"].index("-C") + 1], kit.slot)
+
+
+def test_ac40_a_job_in_the_slot_can_ask_codex_with_full_access(kit):
+    # The allow_codex rule names -Mode FullAccess, so the installed kit must run that mode from the slot.
+    prompt = kit.slot / "question.md"
+    prompt.write_text("what does this do?\n", encoding="utf-8")
+    kit.clear_calls()
+    r = kit.codex("-Mode", "FullAccess", "-FullAccessJustification", "P-4: the Windows sandbox cannot start pwsh under S4U",
+                  "-AuthorVendor", "anthropic", "-PromptFile", str(prompt), "-WorkingDirectory", str(kit.slot), cwd=kit.slot)
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = kit.calls()
+    assert [c["cli"] for c in calls] == ["codex"]
+    args = calls[0]["args"]
+    assert args[args.index("-s") + 1] == "danger-full-access"
+    assert not any("writable_roots" in a for a in args)
 
 
 def test_ac40_a_brief_outside_both_roots_is_refused_and_no_cli_runs(kit):

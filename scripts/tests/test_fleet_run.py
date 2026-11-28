@@ -822,7 +822,10 @@ def test_ac29_a_failed_tree_kill_is_written_to_the_log(tmp_path, monkeypatch):
     monkeypatch.setattr(fleet.subprocess, "run", denied)
     log = tmp_path / "run.log"
     step = [sys.executable, "-c", "import time; print('started', flush=True); time.sleep(60)"]
-    code, reason = fleet.run_steps([step], tmp_path, log, 5)
+    # This is the Windows tree kill, so the test pins os.name; a POSIX host takes the process-group path.
+    with monkeypatch.context() as m:
+        m.setattr(fleet.os, "name", "nt")
+        code, reason = fleet.run_steps([step], tmp_path, log, 5)
     assert reason == "timeout" and code != 0
     text = log.read_text(encoding="utf-8")
     assert "started" in text
@@ -834,6 +837,157 @@ def test_ac29_a_clean_tree_kill_adds_nothing_to_the_log(tmp_path):
     step = [sys.executable, "-c", "import time; print('started', flush=True); time.sleep(60)"]
     assert fleet.run_steps([step], tmp_path, log, 5)[1] == "timeout"
     assert "taskkill" not in log.read_text(encoding="utf-8")
+
+
+# AC-29 on POSIX: the step leads its own session, and a timeout signals the whole process group.
+# These tests patch os.name and os.killpg, so they run on every host. Python 3.12 picks the Path class from
+# os.name, so the patch covers the run_steps call only, and no Path is made while it is in place.
+
+SLEEPER = [sys.executable, "-c", "import time; print('started', flush=True); time.sleep(60)"]
+
+
+class FakeGroup:
+    """Stands in for os.killpg. Signal 0 probes the group; SIGKILL, or SIGTERM when the group obeys it, ends
+    the step's process, the way the kernel would end the group."""
+
+    def __init__(self, obeys_term: bool = False, refuse: bool = False):
+        self.obeys_term = obeys_term
+        self.refuse = refuse
+        self.calls: list[tuple[int, int]] = []
+        self.pid: int | None = None
+        self.ended = False
+
+    def killpg(self, pgid: int, sig: int) -> None:
+        self.calls.append((pgid, sig))
+        if self.refuse:
+            raise PermissionError(1, "Operation not permitted")
+        if self.ended:
+            raise ProcessLookupError(3, "No such process")
+        if sig == 9 or (sig == 15 and self.obeys_term):
+            os.kill(pgid, 15)  # TerminateProcess on Windows, SIGTERM on POSIX: either ends the sleeper
+            self.ended = True
+
+    def signals(self) -> list[int]:
+        return [sig for _, sig in self.calls if sig]
+
+
+def run_as_posix(monkeypatch, tmp_path, group: FakeGroup, grace: float, timeout_s: int = 2):
+    """Run SLEEPER with a POSIX os.name and the fake killpg. Returns (code, reason, Popen kwargs, log text)."""
+    seen: dict = {}
+    real_popen = subprocess.Popen
+
+    def popen(argv, **kw):
+        seen.update(kw)
+        proc = real_popen(argv, **kw)
+        group.pid = proc.pid
+        return proc
+
+    def no_taskkill(argv, **_):
+        raise AssertionError(f"the POSIX path ran {argv[0]}")
+
+    log = tmp_path / "run.log"
+    monkeypatch.setattr(fleet.subprocess, "Popen", popen)
+    monkeypatch.setattr(fleet.subprocess, "run", no_taskkill)
+    monkeypatch.setattr(fleet, "KILL_GRACE_S", grace)
+    with monkeypatch.context() as m:
+        m.setattr(fleet.os, "name", "posix")
+        m.setattr(fleet.os, "killpg", group.killpg, raising=False)
+        m.setattr(fleet.signal, "SIGKILL", 9, raising=False)
+        m.setattr(fleet.signal, "SIGTERM", 15)
+        code, reason = fleet.run_steps([SLEEPER], tmp_path, log, timeout_s)
+    return code, reason, seen, log.read_text(encoding="utf-8")
+
+
+def test_ac29_posix_the_step_starts_its_own_session(tmp_path, monkeypatch):
+    group = FakeGroup(obeys_term=True)
+    _, reason, seen, _ = run_as_posix(monkeypatch, tmp_path, group, grace=5)
+    assert reason == "timeout"
+    assert seen.get("start_new_session") is True
+
+
+def test_ac29_posix_a_timeout_sends_sigterm_then_sigkill_to_the_group(tmp_path, monkeypatch):
+    group = FakeGroup(obeys_term=False)
+    started = time.monotonic()
+    code, reason, _, text = run_as_posix(monkeypatch, tmp_path, group, grace=1)
+    elapsed = time.monotonic() - started
+    assert (reason, code != 0) == ("timeout", True)
+    assert group.signals() == [15, 9]
+    assert {pgid for pgid, _ in group.calls} == {group.pid}
+    assert any(sig == 0 for _, sig in group.calls), "the grace probes the group with signal 0"
+    assert elapsed >= 3 - 0.2, "SIGKILL waits out the grace after the 2 s timeout"
+    assert elapsed < 20
+    assert "may survive" not in text and "taskkill" not in text
+
+
+def test_ac29_posix_a_group_that_ends_on_sigterm_gets_no_sigkill(tmp_path, monkeypatch):
+    group = FakeGroup(obeys_term=True)
+    started = time.monotonic()
+    code, reason, _, text = run_as_posix(monkeypatch, tmp_path, group, grace=30)
+    assert (reason, code != 0) == ("timeout", True)
+    assert group.signals() == [15]
+    assert time.monotonic() - started < 15, "the grace ends as soon as the group is gone"
+    assert "may survive" not in text
+
+
+def test_ac29_posix_a_refused_group_signal_is_written_to_the_log(tmp_path, monkeypatch):
+    group = FakeGroup(refuse=True)
+    code, reason, _, text = run_as_posix(monkeypatch, tmp_path, group, grace=1)
+    assert (reason, code != 0) == ("timeout", True)
+    assert "started" in text
+    assert "may survive" in text and "Operation not permitted" in text
+
+
+def test_ac29_windows_keeps_taskkill_and_no_new_session(tmp_path, monkeypatch):
+    seen: dict = {}
+    ran: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def popen(argv, **kw):
+        seen.update(kw)
+        return real_popen(argv, **kw)
+
+    def taskkill(argv, **_):
+        ran.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+    def no_killpg(*_):
+        raise AssertionError("the Windows path signalled a process group")
+
+    log = tmp_path / "run.log"
+    monkeypatch.setattr(fleet.subprocess, "Popen", popen)
+    monkeypatch.setattr(fleet.subprocess, "run", taskkill)
+    with monkeypatch.context() as m:
+        m.setattr(fleet.os, "name", "nt")
+        m.setattr(fleet.os, "killpg", no_killpg, raising=False)
+        code, reason = fleet.run_steps([SLEEPER], tmp_path, log, 2)
+    assert (reason, code != 0) == ("timeout", True)
+    assert not seen.get("start_new_session")
+    assert len(ran) == 1 and ran[0][:4] == ["taskkill", "/T", "/F", "/PID"]
+
+
+GRANDCHILD = (
+    "import signal, subprocess, sys, time\n"
+    "code = ('import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(8); '\n"
+    "        'open(sys.argv[1], \"w\").close()')\n"
+    "subprocess.Popen([sys.executable, '-c', code, sys.argv[1]])\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "print('started', flush=True)\n"
+    "time.sleep(60)\n"
+)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a real process group needs a POSIX host")
+def test_ac29_posix_a_real_group_that_ignores_sigterm_is_killed(tmp_path, monkeypatch):
+    monkeypatch.setattr(fleet, "KILL_GRACE_S", 1)
+    sentinel = tmp_path / "s"
+    (tmp_path / "spawner.py").write_text(GRANDCHILD, encoding="utf-8")
+    log = tmp_path / "run.log"
+    started = time.monotonic()
+    code, reason = fleet.run_steps([[sys.executable, "spawner.py", str(sentinel)]], tmp_path, log, 2)
+    assert (reason, code != 0) == ("timeout", True)
+    assert "may survive" not in log.read_text(encoding="utf-8")
+    time.sleep(max(0, started + 10 - time.monotonic()))
+    assert not sentinel.exists()
 
 
 def test_ac29_a_member_stays_online_during_a_long_run(tmp_path):

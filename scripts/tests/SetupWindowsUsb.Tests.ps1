@@ -1130,3 +1130,109 @@ Describe 'the Windows rustdesk record' {
         Test-Record $script:recordPath | Should -BeNullOrEmpty
     }
 }
+
+# The end of the run: a member's window must say plainly whether setup worked. A banner names the first failed step
+# and its reason, or the record written, the hub key's fingerprint and what changed. "Setup Windows.cmd" ends with
+# SUCCESS or FAILED from the script's exit code, so a silent exit cannot pass for a finished run.
+Describe 'the end-of-run banner' {
+    BeforeEach {
+        Assert-Loaded
+        $script:usb = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory (Join-Path $script:usb 'members') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $script:usb 'hub.pub'), "$script:HostKey hub`n")
+        $script:recordPath = Join-Path $script:usb 'members/lab-mini07.json'
+        $script:shown = New-Object System.Collections.Generic.List[string]
+        Mock Write-Host { $script:shown.Add([string]$Object) }
+        $script:steps = @(Get-SetupSteps | ForEach-Object { [ordered]@{ step = $_.Id; status = 'ok'; detail = 'already set' } })
+    }
+
+    It 'a run that ended ok prints SETUP COMPLETE with the record path, the hub key fingerprint and the changes, last' {
+        ($script:steps | Where-Object { $_.step -eq 'claude' }).detail = 'installed'
+        ($script:steps | Where-Object { $_.step -eq 'packages' }).detail = 'Git.Git installed, Python.Python.3.14 already installed'
+        ($script:steps | Where-Object { $_.step -eq 'codex' }).detail = 'already installed'
+        $record = [pscustomobject]@{ ok = $true; steps = $script:steps; delivery = $null }
+        Write-Summary $record $script:recordPath
+
+        $body = [Convert]::FromBase64String(($script:HostKey -split ' ')[1])
+        $want = 'SHA256:' + [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($body)).TrimEnd('=')
+        $keygen = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($keygen) { (& $keygen.Source -lf (Join-Path $script:usb 'hub.pub')) | Should -Match ([regex]::Escape($want)) }
+
+        $text = $script:shown -join "`n"
+        $at = [array]::IndexOf($script:shown.ToArray(), ($script:shown | Where-Object { $_ -like 'SETUP COMPLETE*' } | Select-Object -First 1))
+        $at | Should -BeGreaterThan -1
+        @($script:shown)[$at] | Should -BeExactly ("SETUP COMPLETE $([char]0x2014) wrote $script:recordPath")
+        $text | Should -Match ([regex]::Escape("Hub key fingerprint: $want"))
+        $changes = $script:shown | Where-Object { $_ -like 'Changes:*' } | Select-Object -First 1
+        $changes | Should -BeLike '*claude (installed)*'
+        $changes | Should -BeLike '*packages (Git.Git installed*'
+        $changes | Should -Not -BeLike '*codex*'
+        $changes | Should -Not -BeLike '*elevate*'
+        @($script:shown)[-1] | Should -BeExactly $changes
+        $text | Should -Not -Match 'SETUP FAILED'
+    }
+
+    It 'a run that changed nothing says so in the changes line' {
+        $record = [pscustomobject]@{ ok = $true; steps = $script:steps; delivery = $null }
+        Write-Summary $record $script:recordPath
+        @($script:shown)[-1] | Should -BeExactly 'Changes: none, everything was already set up'
+    }
+
+    It 'a hub.pub that cannot be read gives an unknown fingerprint, not a throw' {
+        Remove-Item (Join-Path $script:usb 'hub.pub')
+        $record = [pscustomobject]@{ ok = $true; steps = $script:steps; delivery = $null }
+        { Write-Summary $record $script:recordPath } | Should -Not -Throw
+        ($script:shown -join "`n") | Should -Match 'Hub key fingerprint: unknown \(hub\.pub'
+    }
+
+    It 'a run with a failed step prints SETUP FAILED at the first failed step, with its number and reason, last' {
+        ($script:steps | Where-Object { $_.step -eq 'claude' }).status = 'failed'
+        ($script:steps | Where-Object { $_.step -eq 'claude' }).detail = 'claude is not on PATH after install'
+        ($script:steps | Where-Object { $_.step -eq 'codex' }).status = 'failed'
+        ($script:steps | Where-Object { $_.step -eq 'codex' }).detail = 'codex broke'
+        $record = [pscustomobject]@{ ok = $false; steps = $script:steps; delivery = $null }
+        Write-Summary $record $script:recordPath
+
+        $number = [array]::IndexOf(@(Get-SetupSteps | ForEach-Object Id), 'claude') + 1
+        @($script:shown)[-1] | Should -BeExactly ("SETUP FAILED at step $number (claude): claude is not on PATH after install. " +
+            "The record of this run is in $script:recordPath. Fix this and run it again; repeating is safe.")
+        ($script:shown -join "`n") | Should -Not -Match 'SETUP COMPLETE'
+    }
+
+    It 'Invoke-Main returns <code> and prints no FAILED banner of its own when Start-Setup returns ok <ok>' -ForEach @(
+        @{ ok = $true; code = 0 }
+        @{ ok = $false; code = 1 }
+    ) {
+        $script:startOk = $ok
+        Mock Start-Setup { [pscustomobject]@{ ok = $script:startOk; path = 'x'; record = $null } }
+        Invoke-Main -Usb $script:usb -RunId '' -ForUser '' -ComputerName 'Lab_Mini07' -Self 'x' | Should -Be $code
+        @($script:shown | Where-Object { $_ -like 'SETUP FAILED at start*' }) | Should -BeNullOrEmpty
+    }
+
+    It 'Invoke-Main catches an error that escapes Start-Setup, prints SETUP FAILED and returns 1' {
+        Mock Start-Setup { throw 'the drive was removed' }
+        Invoke-Main -Usb $script:usb -RunId '' -ForUser '' -ComputerName 'Lab_Mini07' -Self 'x' | Should -Be 1
+        @($script:shown)[-1] | Should -BeExactly 'SETUP FAILED at start: the drive was removed. Fix this and run it again; repeating is safe.'
+    }
+
+    It 'the script ends by calling Invoke-Main and exiting with its code' {
+        $text = [IO.File]::ReadAllText($script:SetupPath)
+        $text | Should -Match 'exit \(Invoke-Main '
+    }
+
+    It 'Setup Windows.cmd prints <word> before the pause when the script exits <code>' -ForEach @(
+        @{ code = 0; word = 'SUCCESS' }
+        @{ code = 1; word = 'FAILED' }
+    ) {
+        $kit = Join-Path $TestDrive ("kit-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory $kit | Out-Null
+        Copy-Item -LiteralPath $script:CmdPath -Destination (Join-Path $kit 'setup.cmd')
+        [IO.File]::WriteAllText((Join-Path $kit 'setup-windows.ps1'), "exit $code`r`n")
+        $out = @('' | & cmd.exe /d /c (Join-Path $kit 'setup.cmd') 2>&1 | ForEach-Object { [string]$_ })
+        $text = $out -join "`n"
+        $other = if ($word -eq 'SUCCESS') { 'FAILED' } else { 'SUCCESS' }
+        $text | Should -Match "(?m)^$word\b"
+        $text | Should -Not -Match "(?m)^$other\b"
+        $text.IndexOf($word) | Should -BeLessThan $text.IndexOf('Press any key')
+    }
+}

@@ -1,5 +1,6 @@
 # AC-2 to AC-4 of the fleet agents plan: what setup-member.ps1 publishes, that it is idempotent, and that
-# a real write chooses the Codex sandbox.
+# a real write under S4U decides whether Codex can work. A Codex job runs with full access (P-4), so setup
+# tests full access only and chooses no sandbox.
 BeforeDiscovery {
     # The fleet's machine names: this machine and the members its hub knows. They are read here, never written
     # in this file, so the public repository carries no machine name.
@@ -30,6 +31,9 @@ BeforeAll {
         }
     }
 
+    # The User Path that the existing tests see: it holds the real Claude folder, so a claude.exe there (or its
+    # absence) never changes what they assert. The registry itself is never read or written.
+    $script:HomeBinPath = Join-Path $HOME '.local\bin'
 }
 
 Describe 'setup-member.ps1 publishes no host or credential' {
@@ -55,12 +59,13 @@ Describe 'setup is idempotent' {
         $script:fleetHome = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $script:config = Join-Path $script:fleetHome 'codex\config.toml'
         $script:present = @('claude', 'codex', 'pwsh', 'uv')
+        $script:userPath = $script:HomeBinPath
         Mock Test-MemberTool { $script:present -contains $Name }
         Mock Invoke-Installer { $script:present += $Name }
         Mock Get-ToolVersion { "$Name 1.0" }
         Mock Update-SessionPath {}
-        Mock Invoke-AdminCodexExec {}
-        Mock Invoke-CodexSandboxUninstall {}
+        Mock Get-UserPathValue { $script:userPath }
+        Mock Set-UserPathValue { $script:userPath = $Value }
         Mock Test-CodexWrite { $true }
         Mock Test-ClaudeWrite { $true }
     }
@@ -91,7 +96,7 @@ Describe 'setup is idempotent' {
             Should -Throw '*tool_install_failed:codex*'
     }
 
-    It 'AC-3: a config.toml with other lines keeps them byte-identical' {
+    It 'AC-3: a config.toml with other lines keeps them byte-identical, and only the credentials store line is added' {
         New-Item -ItemType Directory -Force (Split-Path $script:config) | Out-Null
         $others = [Text.Encoding]::GetEncoding(28591).GetBytes("# caf$([char]0xE9)`r`nmodel = `"x`"`n`n[projects.'a']`r`ntrust_level = `"trusted`"`n")
         [IO.File]::WriteAllBytes($script:config, $others)
@@ -101,57 +106,40 @@ Describe 'setup is idempotent' {
         $text = [Text.Encoding]::GetEncoding(28591).GetString($after)
         $kept = [Text.Encoding]::GetEncoding(28591).GetString($others)
         $text.EndsWith($kept) | Should -BeTrue
-        $text.Substring(0, $text.Length - $kept.Length) |
-            Should -Be "windows.sandbox = `"elevated`"`ncli_auth_credentials_store = `"file`"`n"
+        $text.Substring(0, $text.Length - $kept.Length) | Should -Be "cli_auth_credentials_store = `"file`"`n"
     }
 
     It 'AC-3: an existing key is replaced in place and its line ending stays' {
         New-Item -ItemType Directory -Force (Split-Path $script:config) | Out-Null
-        [IO.File]::WriteAllText($script:config, "a = 1`r`nwindows.sandbox = `"old`"`r`nb = 2`r`n")
-        Set-CodexConfigLine -Path $script:config -Key 'windows.sandbox' -Value '"unelevated"' | Should -BeTrue
-        [IO.File]::ReadAllText($script:config) | Should -BeExactly "a = 1`r`nwindows.sandbox = `"unelevated`"`r`nb = 2`r`n"
+        [IO.File]::WriteAllText($script:config, "a = 1`r`ncli_auth_credentials_store = `"keyring`"`r`nb = 2`r`n")
+        Set-CodexConfigLine -Path $script:config -Key 'cli_auth_credentials_store' -Value '"file"' | Should -BeTrue
+        [IO.File]::ReadAllText($script:config) | Should -BeExactly "a = 1`r`ncli_auth_credentials_store = `"file`"`r`nb = 2`r`n"
     }
 
-    It 'AC-3: a [windows] table has its sandbox key replaced inside it, the file still parses and a second run changes nothing' {
+    It 'P-4: a [windows] table and a windows.sandbox line are left byte-identical, the file still parses and a second run changes nothing' {
         New-Item -ItemType Directory -Force (Split-Path $script:config) | Out-Null
-        [IO.File]::WriteAllText($script:config, "model = `"x`"`r`n[windows]`r`nsandbox = `"unelevated`"`r`n[projects.'a']`r`nsandbox = `"keep`"`r`n")
-        Set-CodexConfigLine -Path $script:config -Key 'windows.sandbox' -Value '"elevated"' | Should -BeTrue
-        $after = "model = `"x`"`r`n[windows]`r`nsandbox = `"elevated`"`r`n[projects.'a']`r`nsandbox = `"keep`"`r`n"
-        [IO.File]::ReadAllText($script:config) | Should -BeExactly $after
-        Set-CodexConfigLine -Path $script:config -Key 'windows.sandbox' -Value '"elevated"' | Should -BeFalse
-        [IO.File]::ReadAllText($script:config) | Should -BeExactly $after
-        python -c "import sys, tomllib; print(tomllib.load(open(sys.argv[1], 'rb'))['windows']['sandbox'])" $script:config |
-            Should -Be 'elevated'
-    }
-
-    It 'AC-3: a [windows] table without the key gets it under its header' {
-        New-Item -ItemType Directory -Force (Split-Path $script:config) | Out-Null
-        [IO.File]::WriteAllText($script:config, "[windows] # mine`nother = 1`n")
-        Set-CodexConfigLine -Path $script:config -Key 'windows.sandbox' -Value '"unelevated"' | Should -BeTrue
-        [IO.File]::ReadAllText($script:config) | Should -BeExactly "[windows] # mine`nsandbox = `"unelevated`"`nother = 1`n"
-    }
-
-    It 'AC-3: a [windows] header on the last line with no line end still parses' {
-        New-Item -ItemType Directory -Force (Split-Path $script:config) | Out-Null
-        [IO.File]::WriteAllText($script:config, "a = 1`n[windows]")
-        Set-CodexConfigLine -Path $script:config -Key 'windows.sandbox' -Value '"elevated"' | Should -BeTrue
-        [IO.File]::ReadAllText($script:config) | Should -BeExactly "a = 1`n[windows]`nsandbox = `"elevated`"`n"
-    }
-
-    It 'AC-3: setup run twice on a [windows] table config leaves one valid table' {
-        New-Item -ItemType Directory -Force (Split-Path $script:config) | Out-Null
-        [IO.File]::WriteAllText($script:config, "[windows]`nsandbox = `"unelevated`"`n")
-        Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config | Out-Null
+        $theirs = "[windows]`r`nsandbox = `"unelevated`"`r`n[projects.'a']`r`nsandbox = `"keep`"`r`n"
+        [IO.File]::WriteAllText($script:config, $theirs)
+        $first = Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config
         $before = [IO.File]::ReadAllBytes($script:config)
         $second = Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config
 
+        @($first.changed) | Should -Be @('cli_auth_credentials_store')
         @($second.changed) | Should -BeNullOrEmpty
+        [IO.File]::ReadAllText($script:config) | Should -BeExactly ("cli_auth_credentials_store = `"file`"`n" + $theirs)
         [IO.File]::ReadAllBytes($script:config) | Should -Be $before
         python -c "import sys, tomllib; c = tomllib.load(open(sys.argv[1], 'rb')); print(c['windows']['sandbox'], c['cli_auth_credentials_store'])" $script:config |
-            Should -Be 'elevated file'
+            Should -Be 'unelevated file'
     }
 
-    It 'AC-3: the report carries the fields the live check reads' {
+    It 'P-4: a top-level windows.sandbox line is left as it is' {
+        New-Item -ItemType Directory -Force (Split-Path $script:config) | Out-Null
+        [IO.File]::WriteAllText($script:config, "windows.sandbox = `"elevated`"`n")
+        Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config | Out-Null
+        [IO.File]::ReadAllText($script:config) | Should -BeExactly "cli_auth_credentials_store = `"file`"`nwindows.sandbox = `"elevated`"`n"
+    }
+
+    It 'AC-3: the report carries the fields the live check reads, and no sandbox field' {
         $registry = Join-Path $script:fleetHome 'registry.json'
         New-Item -ItemType Directory -Force $script:fleetHome | Out-Null
         Set-Content $registry '{"classes":{"isolated_worker":{"bindings":{"codex-cli":{"slug":"m-1"}}}}}'
@@ -162,45 +150,68 @@ Describe 'setup is idempotent' {
         $report.versions.pwsh | Should -Be 'pwsh 1.0'
         $report.write_tests.claude | Should -Be 'pass'
         $report.write_tests.codex | Should -Be 'pass'
-        $report.write_tests.codex_sandbox | Should -Be 'pass'
-        $report.elevated_tried | Should -BeTrue
-        $report.sandbox | Should -Be 'elevated'
+        @($report.PSObject.Properties.Name) | Should -Be @('changed', 'versions', 'write_tests', 'isolated_worker_slug', 'reason')
+        @($report.write_tests.PSObject.Properties.Name) | Should -Be @('claude', 'codex')
+    }
+
+    It 'P-4: a report from an older setup with sandbox fields is replaced by one without them' {
+        New-Item -ItemType Directory -Force $script:fleetHome | Out-Null
+        $old = '{"changed":[],"sandbox":"elevated","elevated_tried":true,"write_tests":{"claude":"pass","codex":"pass","codex_sandbox":"fail"},"reason":null}'
+        Set-Content (Join-Path $script:fleetHome 'setup-report.json') $old
+        Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config | Out-Null
+
+        $text = Get-Content (Join-Path $script:fleetHome 'setup-report.json') -Raw
+        $text | Should -Not -Match 'sandbox|elevated_tried'
     }
 }
 
-Describe 'a real write chooses the sandbox' {
+Describe 'Codex is tested with full access only' {
     BeforeEach {
         $script:root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Force $script:root | Out-Null
         $script:config = Join-Path $script:root 'config.toml'
-        $script:writes = @{ elevated = $false; unelevated = $true; full = $true }
-        Mock Invoke-AdminCodexExec {}
-        Mock Invoke-CodexSandboxUninstall {}
-        # Stands in for the S4U run, and always reports success: only the file can tell. A full-access run
-        # ignores the sandbox setting, as Codex does.
+        $script:writes = $true
+        $script:userPath = $script:HomeBinPath
+        Mock Get-UserPathValue { $script:userPath }
+        Mock Set-UserPathValue { $script:userPath = $Value }
+        # Stands in for the S4U run, and always reports success: only the file can tell.
         Mock Invoke-S4uWrite {
-            $sandbox = if ($Sandbox -eq 'danger-full-access') { 'full' } else {
-                [regex]::Match([IO.File]::ReadAllText($script:config), 'windows\.sandbox = "(\w+)"').Groups[1].Value
-            }
-            if ($script:writes[$sandbox]) { Set-Content (Join-Path $Dir $FileName) $Contents -NoNewline }
+            if ($script:writes) { Set-Content (Join-Path $Dir $FileName) $Contents -NoNewline }
             0
         }
     }
 
-    It 'P-4: the full-access test runs the probe with danger-full-access, and the sandbox test with workspace-write' {
-        Test-CodexWrite -ProbeRoot $script:root -FullAccess | Out-Null
-        Should -Invoke Invoke-S4uWrite -Times 1 -Exactly -ParameterFilter { $Cli -eq 'codex' -and $Sandbox -eq 'danger-full-access' }
-        Set-CodexConfigLine -Path $script:config -Key 'windows.sandbox' -Value '"unelevated"' | Out-Null
-        Test-CodexWrite -ProbeRoot $script:root | Out-Null
-        Should -Invoke Invoke-S4uWrite -Times 1 -Exactly -ParameterFilter { $Cli -eq 'codex' -and $Sandbox -eq 'workspace-write' }
+    It 'P-4: the Codex write test runs the probe with full access' {
+        Test-CodexWrite -ProbeRoot $script:root | Should -BeTrue
+        Should -Invoke Invoke-S4uWrite -Times 1 -Exactly -ParameterFilter { $Cli -eq 'codex' }
     }
 
-    It 'P-4: the probe script names the sandbox it was given' {
+    It 'P-4: the probe script runs codex exec with danger-full-access, and nothing else chooses the sandbox' {
         $dir = New-ProbeDir -ProbeRoot $script:root -Cli 'codex'
-        $probe = New-ProbeScript -Cli codex -Dir $dir -FileName 'probe.txt' -Contents 'x' -TokenPath '' -Sandbox 'danger-full-access'
-        Get-Content $probe -Raw | Should -Match "codex exec --skip-git-repo-check --sandbox danger-full-access '"
         $probe = New-ProbeScript -Cli codex -Dir $dir -FileName 'probe.txt' -Contents 'x' -TokenPath ''
-        Get-Content $probe -Raw | Should -Match "codex exec --skip-git-repo-check --sandbox workspace-write '"
+        $text = Get-Content $probe -Raw
+        $text | Should -Match "codex exec --skip-git-repo-check --sandbox danger-full-access '"
+        $text | Should -Not -Match 'workspace-write'
+        (Get-Command New-ProbeScript).Parameters.Keys | Should -Not -Contain 'Sandbox'
+        (Get-Command Test-CliWrite).Parameters.Keys | Should -Not -Contain 'Sandbox'
+        (Get-Command Test-CodexWrite).Parameters.Keys | Should -Not -Contain 'FullAccess'
+    }
+
+    It 'P-4: no sandbox selection is left: <name> is gone' -ForEach @(
+        @{ name = 'Select-CodexSandbox' }
+        @{ name = 'Invoke-AdminCodexExec' }
+        @{ name = 'Invoke-CodexSandboxUninstall' }
+        @{ name = 'Read-SetupReport' }
+    ) {
+        Get-Command $name -CommandType Function -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+    }
+
+    It 'P-4: the script never sets windows.sandbox, never uninstalls a sandbox and never names workspace-write' {
+        $text = Get-Content $script:SetupPath -Raw
+        $text | Should -Not -Match 'windows\.sandbox'
+        $text | Should -Not -Match 'sandbox uninstall'
+        $text | Should -Not -Match 'workspace-write'
+        $text | Should -Not -Match 'elevated_tried|codex_sandbox'
     }
 
     It 'AC-4: exit 0 with no file is a fail' {
@@ -218,44 +229,21 @@ Describe 'a real write chooses the sandbox' {
         Test-CodexWrite -ProbeRoot $script:root | Should -BeTrue
     }
 
-    It 'AC-4: elevated that writes is kept, with no uninstall' {
-        $script:writes.elevated = $true
-        $out = Select-CodexSandbox -ConfigPath $script:config -ProbeRoot $script:root -ElevatedTried $false -Current ''
-
-        $out.sandbox | Should -Be 'elevated'
-        $out.elevated_tried | Should -BeTrue
-        Should -Invoke Invoke-AdminCodexExec -Times 1 -Exactly
-        Should -Invoke Invoke-CodexSandboxUninstall -Times 0 -Exactly
-    }
-
-    It 'AC-4: elevated failing then unelevated passing chooses unelevated and uninstalls once' {
-        $out = Select-CodexSandbox -ConfigPath $script:config -ProbeRoot $script:root -ElevatedTried $false -Current ''
-
-        $out.sandbox | Should -Be 'unelevated'
-        $out.write_test | Should -Be 'pass'
-        $out.elevated_tried | Should -BeTrue
-        Should -Invoke Invoke-CodexSandboxUninstall -Times 1 -Exactly
-        [IO.File]::ReadAllText($script:config) | Should -Match 'windows\.sandbox = "unelevated"'
-    }
-
-    It 'P-4: both sandboxes failing is recorded, and a full-access write that passes exits 0' {
-        $script:writes.unelevated = $false
+    It 'P-4: a full-access write that passes exits 0, with one Codex write test in the run' {
         Mock Test-MemberTool { $true }
         Mock Get-ToolVersion { '1.0' }
         Mock Update-SessionPath {}
         Mock Test-ClaudeWrite { $true }
-        $home2 = Join-Path $script:root 'home'
-        $report = Invoke-MemberSetup -FleetHome $home2 -CodexConfig $script:config
+        $report = Invoke-MemberSetup -FleetHome (Join-Path $script:root 'home') -CodexConfig $script:config
 
         $report.reason | Should -BeNullOrEmpty
         $report.write_tests.codex | Should -Be 'pass'
-        $report.write_tests.codex_sandbox | Should -Be 'fail'
         Get-SetupExitCode -Report $report | Should -Be 0
-        (Get-Content (Join-Path $home2 'setup-report.json') -Raw | ConvertFrom-Json).elevated_tried | Should -BeTrue
+        Should -Invoke Invoke-S4uWrite -Times 1 -Exactly -ParameterFilter { $Cli -eq 'codex' }
     }
 
     It 'P-4: a full-access write that fails reports codex_no_write, and the run exits 1' {
-        $script:writes.full = $false
+        $script:writes = $false
         Mock Test-MemberTool { $true }
         Mock Get-ToolVersion { '1.0' }
         Mock Update-SessionPath {}
@@ -264,29 +252,119 @@ Describe 'a real write chooses the sandbox' {
 
         $report.reason | Should -Be 'codex_no_write'
         $report.write_tests.codex | Should -Be 'fail'
-        $report.write_tests.codex_sandbox | Should -Be 'pass'
         Get-SetupExitCode -Report $report | Should -Be 1
     }
 
     It 'AC-4: a clean run exits 0' {
         Get-SetupExitCode -Report @{ reason = $null } | Should -Be 0
     }
+}
 
-    It 'AC-4: elevated_tried true makes no elevated attempt' {
-        $out = Select-CodexSandbox -ConfigPath $script:config -ProbeRoot $script:root -ElevatedTried $true -Current 'unelevated'
-
-        $out.sandbox | Should -Be 'unelevated'
-        Should -Invoke Invoke-AdminCodexExec -Times 0 -Exactly
-        Should -Invoke Invoke-CodexSandboxUninstall -Times 0 -Exactly
+# The Claude installer puts claude.exe in .local\bin and may leave that folder off the User Path. A job runs under
+# S4U with a PATH built from the registry, so setup puts the folder there. The registry is mocked: the fake User
+# Path is $script:userPath, and the fake Claude folder is in TestDrive.
+Describe 'the Claude folder on the User Path' {
+    BeforeEach {
+        $script:fleetHome = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $script:config = Join-Path $script:fleetHome 'codex\config.toml'
+        $script:bin = Join-Path $TestDrive ("bin-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Force $script:bin | Out-Null
+        $script:userPath = '%SystemRoot%\fake;C:\Tools'
+        $script:present = @('claude', 'codex', 'pwsh', 'uv')
+        Mock Get-UserPathValue { $script:userPath }
+        Mock Set-UserPathValue { $script:userPath = $Value }
+        Mock Test-MemberTool { $script:present -contains $Name }
+        Mock Invoke-Installer { $script:present += $Name }
+        Mock Get-ToolVersion { "$Name 1.0" }
+        Mock Update-SessionPath {}
+        Mock Test-CodexWrite { $true }
+        Mock Test-ClaudeWrite { $true }
     }
 
-    It 'AC-4: a kept elevated that stops writing falls back once, with no second admin run' {
-        Set-CodexConfigLine -Path $script:config -Key 'windows.sandbox' -Value '"elevated"' | Out-Null
-        $out = Select-CodexSandbox -ConfigPath $script:config -ProbeRoot $script:root -ElevatedTried $true -Current 'elevated'
+    It 'a claude.exe in the folder with the folder off the User Path adds it once at the end, keeps the old value and reports user_path' {
+        New-Item -ItemType File (Join-Path $script:bin 'claude.exe') | Out-Null
+        $report = Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config -ClaudeBin $script:bin
 
-        $out.sandbox | Should -Be 'unelevated'
-        Should -Invoke Invoke-AdminCodexExec -Times 0 -Exactly
-        Should -Invoke Invoke-CodexSandboxUninstall -Times 1 -Exactly
+        $script:userPath | Should -BeExactly "%SystemRoot%\fake;C:\Tools;$script:bin"
+        @($report.changed) | Should -Contain 'user_path'
+        Should -Invoke Set-UserPathValue -Times 1 -Exactly
+        Should -Invoke Update-SessionPath -ParameterFilter { $true }
+    }
+
+    It 'two runs leave one entry, and the second run reports no change' {
+        New-Item -ItemType File (Join-Path $script:bin 'claude.exe') | Out-Null
+        Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config -ClaudeBin $script:bin | Out-Null
+        $second = Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config -ClaudeBin $script:bin
+
+        @($script:userPath -split ';' | Where-Object { $_ -ieq $script:bin }).Count | Should -Be 1
+        @($second.changed) | Should -BeNullOrEmpty
+        Should -Invoke Set-UserPathValue -Times 1 -Exactly
+    }
+
+    It 'the folder already there as <label> is not added again' -ForEach @(
+        @{ label = 'other letter case with a trailing backslash'; form = 'upper' }
+        @{ label = 'an %variable% form'; form = 'variable' }
+    ) {
+        New-Item -ItemType File (Join-Path $script:bin 'claude.exe') | Out-Null
+        $entry = if ($form -eq 'upper') { $script:bin.ToUpperInvariant() + '\' } else {
+            $env:FLEET_TEST_CLAUDE_BIN = $script:bin
+            '%FLEET_TEST_CLAUDE_BIN%'
+        }
+        $script:userPath = "C:\Tools;$entry"
+        try {
+            $report = Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config -ClaudeBin $script:bin
+        } finally {
+            Remove-Item Env:\FLEET_TEST_CLAUDE_BIN -ErrorAction SilentlyContinue
+        }
+        Should -Invoke Set-UserPathValue -Times 0 -Exactly
+        @($report.changed) | Should -Not -Contain 'user_path'
+        $script:userPath | Should -BeExactly "C:\Tools;$entry"
+    }
+
+    It 'no claude.exe in the folder writes nothing' {
+        $report = Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config -ClaudeBin $script:bin
+        Should -Invoke Set-UserPathValue -Times 0 -Exactly
+        @($report.changed) | Should -Not -Contain 'user_path'
+    }
+
+    It 'an empty User Path gets the folder alone, and a value that ends in ; gets no second ;' {
+        New-Item -ItemType File (Join-Path $script:bin 'claude.exe') | Out-Null
+        $script:userPath = ''
+        Add-ClaudeUserPath -Folder $script:bin | Should -BeTrue
+        $script:userPath | Should -BeExactly $script:bin
+        $script:userPath = 'C:\Tools;'
+        Add-ClaudeUserPath -Folder $script:bin | Should -BeTrue
+        $script:userPath | Should -BeExactly "C:\Tools;$script:bin"
+    }
+
+    It 'a claude install that leaves claude.exe off PATH puts its folder on the User Path, and the run goes on' {
+        $script:present = @('codex', 'pwsh', 'uv')
+        # The installer puts claude.exe in the folder and leaves the PATH alone, as the member saw.
+        Mock Invoke-Installer { New-Item -ItemType File -Force (Join-Path $script:bin 'claude.exe') | Out-Null }
+        Mock Test-MemberTool {
+            if ($Name -eq 'claude') { return [bool](@($script:userPath -split ';') -contains $script:bin) }
+            $script:present -contains $Name
+        }
+        $report = Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config -ClaudeBin $script:bin
+
+        @($report.changed) | Should -Contain 'claude'
+        @($report.changed) | Should -Contain 'user_path'
+        @($script:userPath -split ';' | Where-Object { $_ -ieq $script:bin }).Count | Should -Be 1
+        $report.reason | Should -BeNullOrEmpty
+    }
+
+    It 'a claude install that leaves no claude.exe still stops the run with tool_install_failed' {
+        $script:present = @('codex', 'pwsh', 'uv')
+        Mock Invoke-Installer {}
+        { Invoke-MemberSetup -FleetHome $script:fleetHome -CodexConfig $script:config -ClaudeBin $script:bin } |
+            Should -Throw '*tool_install_failed:claude*'
+        Should -Invoke Set-UserPathValue -Times 0 -Exactly
+    }
+
+    It 'the registry is read raw and written as an expandable string, so %variables% stay' {
+        $text = Get-Content $script:SetupPath -Raw
+        $text | Should -Match 'DoNotExpandEnvironmentNames'
+        $text | Should -Match 'RegistryValueKind\]::ExpandString'
     }
 }
 

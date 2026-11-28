@@ -28,9 +28,10 @@ Rules for the whole setup:
 On the member, `$FleetHome` is `$HOME\.agent\fleet`, for the user the member runs as.
 
 1. Carry `.agent/fleet/setup-member.ps1` to the member and run it there. It installs what is missing for
-   the current user, sets Codex's config lines, chooses the Codex sandbox by a real write test, tests a
-   full-access Codex write the way a Codex job runs, and writes `setup-report.json`. A sandbox that can't
-   write is recorded, not a failure: Codex jobs run with full access. Run it a second time: the second report must have an empty `changed`. Install
+   the current user, puts the Claude folder (`$HOME\.local\bin`) on the User Path when the installer left
+   it off, sets Codex's credentials store line, tests a full-access Codex write the way a Codex job runs,
+   and writes `setup-report.json`. Codex runs with full access only: setup chooses and tests no sandbox.
+   Run it a second time: the second report must have an empty `changed`. Install
    Python 3.11 or later and git too, if either is missing. Start your report with what was installed. Each
    write test needs that CLI's sign-in, so on a new machine setup reports `claude_no_write` or
    `codex_no_write` until step 6 is done. Run it again after step 6.

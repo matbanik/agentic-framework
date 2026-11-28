@@ -491,7 +491,8 @@ A fleet member runs one Codex job at a time, and every Codex run there goes thro
 - **`-Mode FullAccess`.** A fleet Codex job runs with full access and a fixed `-FullAccessJustification`:
   under the member's S4U task, the Windows sandbox can't start `pwsh` or apply a patch. The job's brief
   keeps its writes to the slot and the system temp folder, and no sandbox enforces that. A Claude job's
-  call to Codex keeps `ReviewReadOnly` or `ReviewWorkspace`.
+  call to Codex also uses `-Mode FullAccess`, for the same reason: its `allow_codex` rule names that mode
+  only, and the call must pass its own `-FullAccessJustification`.
 - **D-5's route: Claude calling Codex.** A Claude job on a member reaches Codex only through this wrapper,
   with `-NonReviewDispatch`, never bare `codex exec`. The answer reaches the job only as a file that Codex
   writes in the slot: the wrapper's stdout carries only its ledger lines. The lock doesn't see a bare

@@ -25,7 +25,8 @@ $script:CodexTaskPath = '\Fleet\Codex\'
 $script:CreditsTaskPath = '\Fleet\Credits\'
 $script:CodexModelClass = 'isolated_worker'
 # P-4: the Windows sandbox can't start pwsh or apply a patch under an S4U task, so a fleet Codex job has full
-# access. The brief keeps it to reading and to writing in its slot and temp. A Claude job's Codex call stays sandboxed.
+# access. The brief keeps it to reading and to writing in its slot and temp. A Claude job's Codex call has full
+# access too: its allow_codex rule in fleet.py names -Mode FullAccess only.
 $script:CodexMode = 'FullAccess'
 $script:CodexJustification = 'Human ruling P-4, 2026-11-05: the Windows sandbox cannot start pwsh or apply a patch under an S4U task'
 $script:TaskLimitHours = 24

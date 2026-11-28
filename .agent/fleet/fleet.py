@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import sqlite3
 import ssl
@@ -90,6 +91,9 @@ CAPABILITY_TIMEOUT_S = 10
 DEFAULT_PORT = 8770
 DEFAULT_RUN_TIMEOUT_S = 1800
 MAX_RUN_TIMEOUT_S = 86400
+# POSIX: how long a timed-out step's process group has after SIGTERM before it gets SIGKILL.
+KILL_GRACE_S = 5
+KILL_POLL_S = 0.1
 RUN_BODY_FIELDS = ("project", "command", "timeout_s")
 RUN_REFS_FIELDS = ("commit", "tree", "bundle")
 RUN_REF_PATTERNS = (("commit", HEX40_RE), ("tree", HEX40_RE), ("bundle", HEX64_RE))
@@ -1555,6 +1559,9 @@ def resolve_command(slot: Path, task: dict) -> list[list[str]]:
 
 def kill_tree(proc: subprocess.Popen, log) -> None:
     """End a timed-out step and its children. A failed tree kill goes in the log, since children may survive."""
+    if os.name != "nt":
+        kill_group(proc, log)
+        return
     r = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
     proc.kill()
     if r.returncode:
@@ -1562,12 +1569,58 @@ def kill_tree(proc: subprocess.Popen, log) -> None:
         log.write(f"\nfleet: taskkill exit {r.returncode}, child processes may survive: {detail}\n".encode())
 
 
+def group_alive(pgid: int) -> bool:
+    """Signal 0 reaches a group with any member left. PermissionError means a member exists that we can't signal."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def signal_group(pgid: int, sig: int, log) -> bool:
+    """Send one signal to the group. Returns False when the group is already gone. A refusal goes in the log."""
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return False
+    except OSError as e:
+        log.write(f"\nfleet: killpg {pgid} signal {sig} refused, child processes may survive: {e}\n".encode())
+    return True
+
+
+def kill_group(proc: subprocess.Popen, log) -> None:
+    """POSIX: the step leads its own session (run_steps), so its process group holds every child it started.
+    SIGTERM lets the tools clean up; the group gets SIGKILL when any member is left after the grace.
+    A child that started its own session left the group, and no signal here reaches it."""
+    pgid = proc.pid
+    if signal_group(pgid, signal.SIGTERM, log):
+        end = time.monotonic() + KILL_GRACE_S
+        while time.monotonic() < end:
+            # The leader stays a zombie, and so a group member, until it is reaped.
+            proc.poll()
+            if not group_alive(pgid):
+                break
+            time.sleep(KILL_POLL_S)
+        else:
+            signal_group(pgid, signal.SIGKILL, log)
+    # The leader alone, in case the group signals were refused. It is a no-op once the leader has been reaped.
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def run_steps(steps: list[list[str]], cwd: Path, log_path: Path, timeout_s: int) -> tuple[int, str | None]:
-    """Run each step in order, with no shell and the member's environment. Returns exit code and reason."""
+    """Run each step in order, with no shell and the member's environment. Returns exit code and reason.
+    On POSIX each step leads a new session, so a timeout can signal its whole process group."""
     deadline = time.monotonic() + timeout_s
     with log_path.open("wb") as log:
         for argv in steps:
-            proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                    start_new_session=(os.name != "nt"))
             try:
                 code = proc.wait(max(deadline - time.monotonic(), 0))
             except subprocess.TimeoutExpired:
@@ -1716,8 +1769,10 @@ def write_member_brief(run: str, quote: str, brief: str) -> Path:
 
 
 def allow_codex_rules(kit: str) -> list[str]:
-    """The only way a remote Claude job reaches Codex: the wrapper, in a mode that isn't full access."""
-    return [f"Bash(pwsh -NoProfile -File {kit}/tools/Invoke-CodexDispatch.ps1 -Mode {mode}:*)" for mode in ("ReviewReadOnly", "ReviewWorkspace")]
+    """The only way a remote Claude job reaches Codex: the wrapper, with full access. P-4: under the member's S4U
+    task the Windows sandbox can't start pwsh, so a sandboxed mode can't work there (human direction 2026-11-28).
+    The wrapper still requires its -FullAccessJustification, and the job's brief keeps Codex to the slot."""
+    return [f"Bash(pwsh -NoProfile -File {kit}/tools/Invoke-CodexDispatch.ps1 -Mode FullAccess:*)"]
 
 
 def member_manifest(body: dict, slot: Path, brief: Path, claude: str) -> dict:

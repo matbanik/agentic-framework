@@ -109,8 +109,11 @@ PATH, and Codex in `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`.
 
 You can run a script again at any time, and a repeat run changes nothing. Each run sends a new record.
 
-If a step fails, the window says which one, and the record still goes to the hub with that result. When the
-send fails (no route to the hub, a firewall, a wrong token), the window says so. Eject the drive before you
+If a step fails, the window says which one, and the record still goes to the hub with that result. On Windows
+the last lines say it plainly: `SETUP COMPLETE` with the record's path, the hub key's fingerprint and what
+changed, or `SETUP FAILED at step N` with the reason. The fingerprint is the one `ssh-keygen -lf` prints for the
+hub's public key, so you can compare the two. Then **Setup Windows.cmd** prints `SUCCESS` or `FAILED` from the script's exit code before it waits for
+a key. A repeat run is safe after a failure. When the send fails (no route to the hub, a firewall, a wrong token), the window says so. Eject the drive before you
 unplug it: in Files on Linux, or in Finder on macOS. A drive pulled out without ejecting can lose the copy
 of the record the script just wrote. Then take the drive back to the hub machine and use step 3 on the drive.
 
