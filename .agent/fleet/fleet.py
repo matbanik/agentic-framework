@@ -1194,11 +1194,16 @@ def snapshot_identity(repo: Path) -> tuple[str, str]:
     return name, email
 
 
-def make_snapshot(repo: Path, task: str, identity: tuple[str, str] | None = None) -> tuple[dict, bytes]:
+def make_snapshot(
+    repo: Path, task: str, identity: tuple[str, str] | None = None, allow: tuple[str, ...] = (),
+) -> tuple[dict, bytes]:
     """Bundle the working tree through a copy of the index. Returns the task's refs and the bundle.
 
     The repo's index, HEAD, files and branches stay as they are. The only trace is dangling objects.
     The commit carries ``identity``, or ``snapshot_identity(repo)`` when none is given.
+    Each path in ``allow`` is an exact path of the snapshot or its history that the secret-name rule lets
+    through for this one snapshot; an unknown path refuses ``allow_path_unknown:<path>``. The rule reads
+    names only, so an allowed path must hold no secret.
     """
     head = git(repo, "rev-parse", "--verify", "-q", "HEAD", refuse="no_head")
     name, email = identity or snapshot_identity(repo)
@@ -1223,8 +1228,13 @@ def make_snapshot(repo: Path, task: str, identity: tuple[str, str] | None = None
         tree = git(repo, "write-tree", env=env)
         # Checked before commit-tree, so a refusal leaves no commit: the paths the snapshot changes, then the history's.
         changed = git(repo, "diff", "--no-renames", "--name-only", "-z", head, tree).split("\0")
-        for path in changed + bundle_paths(repo, head):
-            if is_secret_path(path):
+        paths = changed + bundle_paths(repo, head)
+        known = set(paths)
+        for path in allow:
+            if not path or path not in known:
+                raise Refuse(f"allow_path_unknown:{path}")
+        for path in paths:
+            if path not in allow and is_secret_path(path):
                 raise Refuse(f"snapshot_secret_risk:{path}")
         commit = git(repo, "commit-tree", tree, "-p", head, "--no-gpg-sign", "-m", f"fleet snapshot {task}", env=env)
         git(repo, "update-ref", ref, commit)
@@ -1243,12 +1253,13 @@ def cmd_run(args) -> int:
     repo = Path(args.repo)
     manifest = read_manifest(repo)
     task = new_id()
-    refs, data = make_snapshot(repo, task)
+    allowed = list(dict.fromkeys(args.allow_path))
+    refs, data = make_snapshot(repo, task, allow=tuple(allowed))
     api(client, "PUT", f"/v1/blobs/{refs['bundle']}", raw=data)
     body = {"project": manifest["project"], "command": args.command, "timeout_s": args.timeout}
     env = new_message("orchestrator", args.member, "run", body, task)
     env["refs"] = refs
-    print_json({**api(client, "POST", "/v1/tasks", env), **refs})
+    print_json({**api(client, "POST", "/v1/tasks", env), **refs, "allowed": allowed})
     return 0
 
 
@@ -2250,6 +2261,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--repo", required=True)
     run.add_argument("command", type=parse_name)
     run.add_argument("--timeout", type=int, default=DEFAULT_RUN_TIMEOUT_S)
+    run.add_argument(
+        "--allow-path", action="append", default=[], metavar="PATH",
+        help="An exact path of the snapshot or its history that the secret-name rule lets through for this job; "
+        "repeatable. The rule reads names only, so the file must hold no secret",
+    )
     run.set_defaults(fn=cmd_run)
     agent = sub.add_parser("agent", help="Start, talk to, resume and stop a Claude or Codex job on a member")
     agent.set_defaults(fn=cmd_agent)

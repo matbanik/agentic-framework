@@ -453,6 +453,62 @@ def test_ac24_a_secret_on_a_branch_the_bundle_leaves_out_passes(hub, dirty):
     assert run_task(hub, "alpha", dirty, "test")["tree"]
 
 
+# AC-948 (D-1 A): run --allow-path names exact paths that the secret-name rule lets through for one job
+
+
+def test_run_allow_path_passes_an_exact_path_and_lists_it(hub, dirty):
+    hub.pair("alpha")
+    (dirty / "docs").mkdir()
+    (dirty / "docs" / "x-credentials.md").write_text("x\n", encoding="utf-8")
+    r = hub.cli("run", "alpha", "--repo", str(dirty), "test")
+    assert (r.returncode, r.stderr.strip()) == (2, "snapshot_secret_risk:docs/x-credentials.md")
+    run = run_task(hub, "alpha", dirty, "test", "--allow-path", "docs/x-credentials.md")
+    assert run["tree"]
+    assert run["allowed"] == ["docs/x-credentials.md"]
+    assert "docs/x-credentials.md" in git(dirty, "ls-tree", "-r", "--name-only", run["tree"]).splitlines()
+
+
+def test_run_allow_path_refuses_an_unknown_path(hub, dirty):
+    hub.pair("alpha")
+    blobs, rows = blob_files(hub), hub.rows()
+    r = hub.cli("run", "alpha", "--repo", str(dirty), "test", "--allow-path", "docs/none-credentials.md")
+    assert (r.returncode, r.stderr.strip()) == (2, "allow_path_unknown:docs/none-credentials.md")
+    assert (blob_files(hub), hub.rows()) == (blobs, rows)
+    assert git(dirty, "for-each-ref", "refs/fleet") == ""
+
+
+def test_run_allow_path_needs_the_exact_path_not_a_pattern(hub, dirty):
+    hub.pair("alpha")
+    (dirty / "deploy.pem").write_text("x\n", encoding="utf-8")
+    r = hub.cli("run", "alpha", "--repo", str(dirty), "test", "--allow-path", "*.pem")
+    assert (r.returncode, r.stderr.strip()) == (2, "allow_path_unknown:*.pem")
+    assert run_task(hub, "alpha", dirty, "test", "--allow-path", "deploy.pem")["allowed"] == ["deploy.pem"]
+
+
+def test_run_allow_path_lets_only_the_named_path_through(hub, dirty):
+    hub.pair("alpha")
+    (dirty / "deploy.pem").write_text("x\n", encoding="utf-8")
+    (dirty / "aws_credentials.txt").write_text("x\n", encoding="utf-8")
+    r = hub.cli("run", "alpha", "--repo", str(dirty), "test", "--allow-path", "deploy.pem")
+    assert (r.returncode, r.stderr.strip()) == (2, "snapshot_secret_risk:aws_credentials.txt")
+    assert git(dirty, "for-each-ref", "refs/fleet") == ""
+
+
+def test_run_allow_path_covers_a_path_of_the_history(hub, tmp_path):
+    hub.pair("alpha")
+    repo = new_repo(tmp_path / "repo")
+    write_manifest(repo, "demo", {"test": [[PYTHON, "-V"]]})
+    secret_deleted_later(repo)
+    r = hub.cli("run", "alpha", "--repo", str(repo), "test")
+    assert (r.returncode, r.stderr.strip()) == (2, "snapshot_secret_risk:deploy.pem")
+    assert run_task(hub, "alpha", repo, "test", "--allow-path", "deploy.pem")["allowed"] == ["deploy.pem"]
+
+
+def test_run_allow_path_absent_gives_an_empty_list(hub, dirty):
+    hub.pair("alpha")
+    assert run_task(hub, "alpha", dirty, "test")["allowed"] == []
+
+
 # AC-25: end to end
 
 

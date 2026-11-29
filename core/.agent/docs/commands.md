@@ -123,6 +123,10 @@ uv run python tools/coordination_events.py report --log <events.jsonl> [--hook-l
 uv run python tools/gate_platform.py show --json   # Stage and test platform classes (read-only JSON)
 uv run python tools/gate_platform.py check         # Fails on a stage with no class
 
+# Fleet stage compare (pilot A)
+uv run python tools/fleet_stage_compare.py capture --config tools/fleet_stage_compare.json   # Run the configured stage; print its record
+uv run python tools/fleet_stage_compare.py compare SUPER.json MEMBER.json   # Exit 1 on an id or outcome difference
+
 # Development (current scaffold)
 pytest --cov=packages/core --cov-report=term            # Coverage (advisory)
 

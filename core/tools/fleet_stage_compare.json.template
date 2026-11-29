@@ -1,0 +1,25 @@
+{
+  "schema": "fleet-stage-compare/1",
+  "member": "",
+  "stage": "",
+  "check": "",
+  "workers": 4,
+  "workers_env": "",
+  "runs_dir_env": "",
+  "gate": [],
+  "tools": [
+    "uv",
+    "node",
+    "npm",
+    "git"
+  ],
+  "secret_env_patterns": [
+    "*SECRET*",
+    "*TOKEN*",
+    "*PASSWORD*",
+    "*PASSPHRASE*",
+    "*API_KEY*",
+    "*PRIVATE_KEY*"
+  ],
+  "components": {}
+}
