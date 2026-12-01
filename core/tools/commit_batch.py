@@ -51,6 +51,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from types import ModuleType
 from typing import Any, Protocol, TypedDict, cast
@@ -3579,6 +3580,134 @@ def _refuse_sync_dirt_moved(land: LandOp, moved: str) -> rp.Refusal:
         f"{rp.display_path(land.folder / SYNC_DIRT_NAME)}; restore its bytes, or remove "
         "the snapshot to take a new one, then run lanes.py land recover",
     )
+
+
+def _journal_entry(
+    record: Mapping[str, Any], phase: str, status: str
+) -> dict[str, Any] | None:
+    """The last journal entry of ``phase`` and ``status`` in an op record, or None."""
+    journal = record.get("journal")
+    if not isinstance(journal, list):
+        return None
+    found: list[dict[str, Any]] = [
+        cast(dict[str, Any], item)
+        for item in cast(list[object], journal)
+        if isinstance(item, dict)
+        and cast(dict[str, Any], item).get("phase") == phase
+        and cast(dict[str, Any], item).get("status") == status
+    ]
+    return found[-1] if found else None
+
+
+def _entry_evidence(entry: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The ``evidence`` map of a journal entry (empty when there is none)."""
+    value = entry.get("evidence") if entry is not None else None
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def _record_identity(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``identity`` map of an op record (empty when it is not a map)."""
+    value = record.get("identity")
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def _journal_time(value: object) -> datetime | None:
+    """A journal ``ts`` (``YYYY-MM-DDTHH:MM:SSZ``, UTC) as a time, or None when unparsable."""
+    if not isinstance(value, str) or rp.DATE_RE.fullmatch(value) is None:
+        return None
+    try:
+        return datetime.strptime(value, rp.TIMESTAMP_FORMAT).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+class _AuthorityReader:
+    """``AUTHORITY`` readers of one split; the store snapshot is read once, on first use."""
+
+    def __init__(self, repo: rp.Repo) -> None:
+        self.repo = repo
+        self._store: rp.Store | None = None
+        self._store_read = False
+        self._trees: dict[str, str | None] = {}
+
+    def store(self) -> rp.Store | None:
+        """The store snapshot with its history check, or None when it does not load."""
+        if not self._store_read:
+            self._store_read = True
+
+            def _read() -> rp.Store:
+                store = rp._load_store(self.repo)
+                rp._check_history(self.repo, store, None, check_grant=False)
+                return store
+
+            try:
+                self._store = rp._snapshot(self.repo, _read)
+            except (rp.Refusal, rp.NonAuthorizing, rp.GitError, OSError, ValueError):
+                self._store = None
+        return self._store
+
+    def tree(self, commit: str) -> str | None:
+        """The tree of ``commit``, or None."""
+        if commit not in self._trees:
+            proc = _run_git(
+                self.repo.top, "rev-parse", "--verify", "-q", f"{commit}^{{tree}}"
+            )
+            text = proc.stdout.decode("ascii", "replace").strip()
+            self._trees[commit] = text if proc.returncode == 0 and text else None
+        return self._trees[commit]
+
+    def standing(self, uid: str, act: object, started: Mapping[str, Any]) -> bool:
+        """The standing route: the grant ``uid`` covered ``act`` at the published ``ts``.
+
+        The grant's envelope is valid, ``act`` is one of its grants, and neither a
+        revocation nor a superseding grant is dated at or before the ``ts`` of the
+        published ``started`` entry. An unparsable time fails closed.
+        """
+        store = self.store()
+        at = _journal_time(started.get("ts"))
+        if store is None or at is None:
+            return False
+        grant = store.grants.get(uid)
+        if grant is None or not rp._standing_envelope_ok(grant, uid):
+            return False
+        offer = cast(dict[str, Any], grant["offer"])
+        if not isinstance(act, str) or act not in cast(list[str], offer["grants"]):
+            return False
+        for line in store.revocations:
+            if line.get("revoked") == uid:
+                when = _journal_time(line.get("ts"))
+                if when is None or when <= at:
+                    return False
+        newer_id = grant.get("superseded_by")
+        if newer_id != "none":
+            newer = store.grants.get(newer_id) if isinstance(newer_id, str) else None
+            newer_offer = newer.get("offer") if isinstance(newer, dict) else None
+            when = (
+                _journal_time(cast(dict[str, Any], newer_offer).get("date"))
+                if isinstance(newer_offer, dict)
+                else None
+            )
+            if when is None or when <= at:
+                return False
+        return True
+
+    def human(self, claim: Path) -> bool:
+        """The human route: the ``direction.json`` claim reads through ``_human_record``."""
+        try:
+            value = rp._load_json(rp._read_bytes(claim) or b"")
+        except (OSError, ValueError):
+            return False
+        if not isinstance(value, dict):
+            return False
+        body = cast(dict[str, Any], value)
+        session, uid = body.get("session"), body.get("message_uuid")
+        if not isinstance(session, str) or not isinstance(uid, str):
+            return False
+        try:
+            rp._human_record(self.repo, session, uid)
+        except (rp.Refusal, rp.NonAuthorizing, OSError, ValueError):
+            return False
+        return True
 
 
 def land_sync(repo: rp.Repo, land: LandOp) -> None:

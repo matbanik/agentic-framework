@@ -189,6 +189,19 @@ Card = dict[str, Any]
 STALE_S = 21600
 REGISTRY_WAIT_S = 10.0
 POLL_S = 0.05
+
+# Design §2.4: the junction files only the integrator edits (D-P10, §5.4).
+JUNCTION_FILES = (
+    ".agent/context/known-issues.yaml",
+    ".agent/context/meu-status.yaml",
+    ".agent/context/meu-registry.md",
+    ".agent/context/known-issues.md",
+    "docs/BUILD_PLAN.md",
+    ".agent/context/current-focus.md",
+    "docs/execution/metrics.md",
+    ".secrets.baseline",
+    "tools/temp_citation_baseline.json",
+)
 # Design §2.4, §9.2: the junction files only the integrator edits are project data,
 # the ``junction_files`` key of ``.agent/credits/worktree.json`` (D-P10, §5.4).
 JUNCTION_KEY = "junction_files"
@@ -355,6 +368,23 @@ MEU_STATUS_FILE = ".agent/context/meu-status.yaml"
 KI_YAML_FILE = ".agent/context/known-issues.yaml"
 KI_MD_FILE = ".agent/context/known-issues.md"
 METRICS_FILE = "docs/execution/metrics.md"
+
+# G6: the header of the metrics table, the METRICS_HEADERS of
+# tools/validate_closeout_artifacts.py. Importing that module would put its own
+# imports on the lane path, where every module must be pinned (AC-785.32). The
+# anchor tests build their header from METRICS_HEADERS, so the two stay the same.
+METRICS_HEADERS = (
+    "Date",
+    "MEU(s)",
+    "Tool Calls",
+    "Time to First Green",
+    "Tests Added",
+    "Codex Findings",
+    "Handoff Score",
+    "Rule Adherence",
+    "Prompt→Commit (min)",
+    "Notes",
+)
 # Step 3 (D:237, AC-785.15, R1-F8): current-focus.md is P's text plus the landed lane.
 CURRENT_FOCUS_FILE = ".agent/context/current-focus.md"
 FOCUS_LANDED_HEADING = "## Landed lanes"
@@ -3570,13 +3600,26 @@ class ReplayConflict(Exception):
         self.paths = sorted(paths)
 
 
-def _replay_onto(candidate: Path, onto: str, upstream: str, tip: str) -> str:
+def _replay_onto(
+    candidate: Path,
+    onto: str,
+    upstream: str,
+    tip: str,
+    *,
+    take_parent_locks: bool = False,
+    locks_taken: list[str] | None = None,
+) -> str:
     """Rebase the commits ``upstream``..``tip`` onto ``onto`` in ``candidate`` (L1).
 
     The candidate's detached ``HEAD`` moves to ``tip`` first when it is elsewhere,
     then ``git -c core.longpaths=true -c rebase.updateRefs=false rebase --onto
     <onto> <upstream>`` runs, so no branch of any repository moves. The lane
     land (``_rebase``) and the replay land (``land replay``) share this step.
+
+    With ``take_parent_locks`` (the replay land, MEU-958 958-d) a conflicted lock file
+    is no conflict: the side of ``onto`` (P) is taken, the path is added to
+    ``locks_taken`` and the rebase continues. A conflict in any other path stops as
+    before, and the stop lists no lock path.
 
     Returns:
         The rebased ``HEAD`` of the candidate.
@@ -3588,27 +3631,75 @@ def _replay_onto(candidate: Path, onto: str, upstream: str, tip: str) -> str:
     head = _git(candidate, "rev-parse", "--verify", "HEAD")
     if head.returncode != 0 or head.stdout.decode("utf-8", "replace").strip() != tip:
         _git_text(candidate, "checkout", "--quiet", "--detach", tip)
-    proc = _git(
-        candidate,
-        *GIT_LONGPATHS,
-        "-c",
-        "rebase.updateRefs=false",
-        "rebase",
-        "--onto",
-        onto,
-        upstream,
-    )
-    if proc.returncode != 0:
-        conflicted: list[str] = []
+    rebase_args = (*GIT_LONGPATHS, "-c", "rebase.updateRefs=false")
+    proc = _git(candidate, *rebase_args, "rebase", "--onto", onto, upstream)
+    steps = 0
+    while proc.returncode != 0:
         unmerged = _git(candidate, "diff", "--name-only", "--diff-filter=U", "-z")
-        if unmerged.returncode == 0:
-            conflicted = sorted(_split_z(unmerged.stdout))
+        conflicted = (
+            sorted(_split_z(unmerged.stdout)) if unmerged.returncode == 0 else []
+        )
+        others = [rel for rel in conflicted if rel not in REPLAY_LOCK_FILES]
+        steps += 1
+        if (
+            conflicted
+            and take_parent_locks
+            and not others
+            and steps <= REPLAY_ONTO_MAX_STEPS
+        ):
+            for rel in conflicted:
+                _take_parent_side(candidate, rel)
+                if locks_taken is not None and rel not in locks_taken:
+                    locks_taken.append(rel)
+            proc = _git(
+                candidate,
+                *rebase_args,
+                "-c",
+                "core.editor=true",
+                "rebase",
+                "--continue",
+            )
+            continue
+        if (
+            not conflicted
+            and take_parent_locks
+            and locks_taken
+            and steps <= REPLAY_ONTO_MAX_STEPS
+            and _git(candidate, "diff", "--cached", "--quiet").returncode == 0
+        ):
+            # The resolved commit holds nothing else than the lock: it drops out.
+            proc = _git(candidate, *rebase_args, "rebase", "--skip")
+            continue
         _git(candidate, "rebase", "--abort")
         if conflicted:
-            raise ReplayConflict(onto, tip, conflicted)
+            raise ReplayConflict(onto, tip, others if take_parent_locks else conflicted)
         output = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
         raise Refusal("git_failed", f"git rebase exited {proc.returncode}: {output}")
     return _git_text(candidate, "rev-parse", "--verify", "HEAD").strip()
+
+
+def _take_parent_side(candidate: Path, rel: str) -> None:
+    """Resolve the conflicted lock file ``rel`` to the side of P (the rebase ``--ours``).
+
+    A lock file that P deleted is removed. The result is added to the index.
+
+    Raises:
+        Refusal: ``git_failed`` when git cannot take the side.
+    """
+    taken = _git(candidate, *GIT_LONGPATHS, "checkout", "--ours", "--", rel)
+    step = "add"
+    if taken.returncode == 0:
+        proc = _git(candidate, *GIT_LONGPATHS, "add", "--", rel)
+    else:
+        step = "rm"
+        proc = _git(candidate, *GIT_LONGPATHS, "rm", "--quiet", "-f", "--", rel)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+        _git(candidate, "rebase", "--abort")
+        raise Refusal(
+            "git_failed",
+            f"git {step} of the lock file {rel} exited {proc.returncode}: {detail}",
+        )
 
 
 def _rebase(
@@ -3853,6 +3944,11 @@ def _ki_states(candidate: Path) -> dict[str, str]:
 def _cell_count(row: str) -> int:
     """The cells of one Markdown table row (an escaped ``\\|`` is not a separator)."""
     return len(_CELL_SPLIT_RE.split(row.strip())) - 2
+
+
+def _cells(row: str) -> tuple[str, ...]:
+    """The stripped cell texts of one Markdown table row, split as ``_cell_count`` splits."""
+    return tuple(cell.strip() for cell in _CELL_SPLIT_RE.split(row.strip())[1:-1])
 
 
 def _metrics_anchor(lines: Sequence[str]) -> tuple[int, int] | None:
@@ -7926,6 +8022,43 @@ REPLAY_CANDIDATE_PREFIX = "replay-"
 REPLAY_HOOKS_FOLDER = "replay-no-hooks"
 REPLAY_FILE_MODES = frozenset({"100644", "100755"})
 
+# MEU-957 (AC-957.1, AC-957.4): the session result record route of the replay. A
+# snapshot that carries ``<plan>/session-result.json`` lands through the main tree's
+# ``tools/session_result.py`` (never the candidate's copy), not the handoff requests.
+SESSION_RESULT_NAME = "session-result.json"
+
+SESSION_RESULT_TOOL = "tools/session_result.py"
+
+RECORD_TOOL_TIMEOUT_S = 900
+
+# MEU-958 (958-c, 958-d): the lock files and the manifests of the candidate build. The
+# replay land takes the side of P for a conflicted lock file, and runs the main tree's
+# ``tools/lock_intents.py regenerate`` as a child (AG6-D4) when S has a record, S changes
+# a lock or a manifest, or a lock conflicts.
+REPLAY_LOCK_FILES = frozenset(
+    {"uv.lock", "ui/package-lock.json", "mcp-server/package-lock.json"}
+)
+
+REPLAY_MANIFEST_FILES = frozenset({"ui/package.json", "mcp-server/package.json"})
+
+REPLAY_ONTO_MAX_STEPS = 1000
+
+LOCK_INTENTS_TOOL = "tools/lock_intents.py"
+
+LOCK_CHANGES_NAME = "lock-changes.json"
+
+LOCK_TOOL_TIMEOUT_S = 7200
+
+LOCK_REASON_PREFIXES = ("lock_bad:", "record_bad:")
+
+RECORD_REASON_PREFIXES = ("record_bad:", "record_apply:")
+
+# MEU-952 (952-a): the land journal's record of each land and the reconcile request
+# that a text conflict with a landed run writes for ``tools/replay_reconcile.py``.
+LANDED_LOG_NAME = "landed.jsonl"
+
+RECONCILE_REQUEST_NAME = "reconcile-request.json"
+
 
 @dataclass(frozen=True)
 class ReplaySource:
@@ -8300,6 +8433,327 @@ def _replay_owns(violation: Refusal) -> Refusal:
     return violation
 
 
+def _is_ancestor(top: Path, older: str, newer: str) -> bool:
+    """True when ``older`` is an ancestor of ``newer`` (or the same commit).
+
+    Raises:
+        Refusal: ``git_failed`` for an exit other than 0 or 1.
+    """
+    proc = _git(top, "merge-base", "--is-ancestor", older, newer)
+    if proc.returncode not in (0, 1):
+        raise Refusal(
+            "git_failed",
+            f"git merge-base --is-ancestor exited {proc.returncode}: "
+            f"{proc.stderr.decode('utf-8', 'replace').strip()}",
+        )
+    return proc.returncode == 0
+
+
+def _landed_side(source: ReplaySource, parent: str, paths: Sequence[str]) -> str | None:
+    """The run of the newest landed record that this conflict is with, or None.
+
+    A record of ``<common>/{{PROJECT_NAME}}-results/landed.jsonl`` qualifies when its commit is
+    on main (an ancestor of P), is not an ancestor of the run's base B, and changed one
+    of the conflict ``paths``. A line that does not parse is skipped.
+    """
+    log = source.common / RESULT_LEDGER_FOLDER / LANDED_LOG_NAME
+    try:
+        lines = log.read_bytes().decode("utf-8").splitlines() if log.is_file() else []
+    except (OSError, UnicodeDecodeError):
+        return None
+    wanted = set(paths)
+    for raw in reversed(lines):
+        try:
+            item: object = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        record = cast(dict[str, object], item)
+        run, commit = record.get("run"), record.get("commit")
+        if not (
+            isinstance(run, str)
+            and REPLAY_RUN_RE.fullmatch(run)
+            and run != source.run
+            and isinstance(commit, str)
+            and REPLAY_OID_RE.fullmatch(commit)
+        ):
+            continue
+        top = source.top
+        if _git(top, "cat-file", "-e", f"{commit}^{{commit}}").returncode != 0:
+            continue
+        if not _is_ancestor(top, commit, parent) or _is_ancestor(
+            top, commit, source.base
+        ):
+            continue
+        changed = _git(
+            top,
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            f"{commit}^",
+            commit,
+        )
+        if changed.returncode != 0:
+            continue
+        names = {
+            item.decode("utf-8", "surrogateescape")
+            for item in changed.stdout.split(b"\0")
+            if item
+        }
+        if names & wanted:
+            return run
+    return None
+
+
+def _reconcile_request(
+    source: ReplaySource, parent: str, paths: Sequence[str]
+) -> Path | None:
+    """952-a: write the reconcile request of a conflict with a landed run.
+
+    ``<common>/{{PROJECT_NAME}}-results/<run>/reconcile-request.json`` holds exactly ``base``
+    (P), ``sides`` (the landed run, then this run) and ``paths`` (sorted). With no
+    landed side, or when the write fails, nothing is written and the refusal stays the
+    AG3 ``land_conflict:<paths>``.
+    """
+    landed = _landed_side(source, parent, paths)
+    if landed is None:
+        return None
+    body = {"base": parent, "sides": [landed, source.run], "paths": sorted(paths)}
+    path = source.common / RESULT_LEDGER_FOLDER / source.run / RECONCILE_REQUEST_NAME
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _replace_atomically(
+            path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        )
+    except OSError as exc:
+        print(f"reconcile_request_failed: {exc}", file=sys.stderr)
+        return None
+    return path
+
+
+def _record_tool(source: ReplaySource, candidate: Path, *args: str) -> str:
+    """Run the main tree's ``tools/session_result.py`` with ``args`` in ``candidate``.
+
+    Returns:
+        The tool's standard output.
+
+    Raises:
+        Refusal: ``record_bad:tool_missing`` (no tool in the main tree),
+            ``record_apply:tool:timeout``, ``record_apply:tool:start``, or the last
+            ``record_bad:``/``record_apply:`` line the tool printed on a nonzero
+            exit (``record_apply:tool:exit_<code>`` when it printed none).
+    """
+    tool = source.top / SESSION_RESULT_TOOL
+    if not tool.is_file():
+        raise Refusal(
+            "record_bad:tool_missing", f"{tool} is not a file in the main tree"
+        )
+    env = dict(_git_env(), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(tool), *args],
+            cwd=str(candidate),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=RECORD_TOOL_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise Refusal(
+            "record_apply:tool:timeout",
+            f"{tool} {args[0]} ran over {RECORD_TOOL_TIMEOUT_S} s",
+        ) from None
+    except OSError as exc:
+        raise Refusal("record_apply:tool:start", f"cannot run {tool}: {exc}") from None
+    out = proc.stdout.decode("utf-8", "replace")
+    if proc.returncode != 0:
+        reasons = [
+            line.strip()
+            for line in out.splitlines()
+            if line.strip().startswith(RECORD_REASON_PREFIXES)
+        ]
+        detail = proc.stderr.decode("utf-8", "replace").strip()
+        raise Refusal(
+            reasons[-1] if reasons else f"record_apply:tool:exit_{proc.returncode}",
+            f"{tool} {args[0]} exited {proc.returncode}: {detail[-1000:]}",
+        )
+    return out
+
+
+def _replay_record(source: ReplaySource, candidate: Path, record_rel: str) -> None:
+    """The record route of the replay (AC-957.1, AC-957.4): check, then apply in C.
+
+    S may not edit a junction file on this route; the handoff requests and a record
+    are two routes, so a handoff of the plan with request rows refuses. The main
+    tree's tool checks the record against B and S, then applies it in C; the copy
+    of the tool in C never runs (AG6-D4).
+
+    Raises:
+        Refusal: ``record_bad:junction_edit:<rel>``, ``record_bad:two_routes``,
+            ``junction_unreadable:handoff`` or a ``_record_tool`` refusal.
+    """
+    ignorecase = _ignorecase(source.top)
+    junction = {_normalize(rel, ignorecase): rel for rel in JUNCTION_FILES}
+    changed, _ = _commit_change_set(candidate, source.base, source.commit)
+    for rel in changed:
+        hit = junction.get(_normalize(rel, ignorecase))
+        if hit is not None:
+            raise Refusal(
+                f"record_bad:junction_edit:{hit}",
+                f"{source.commit} edits {rel}; a record run writes the junction "
+                "files only through its operations",
+            )
+    for rel in _handoff_set(candidate, source.plan):
+        handoff = _repo_file(candidate, rel)
+        if handoff is None:
+            continue
+        try:
+            rows = _request_rows(handoff.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError) as exc:
+            raise Refusal(
+                "junction_unreadable:handoff", f"cannot read {handoff}: {exc}"
+            ) from None
+        if rows:
+            raise Refusal(
+                "record_bad:two_routes",
+                f"{rel} has integration requests and {record_rel} is a record; "
+                "a run lands through one route",
+            )
+    store = str(source.common / RESULT_LEDGER_FOLDER)
+    task = f"{source.plan}/task.md"
+    _record_tool(
+        source,
+        candidate,
+        "check",
+        "--record",
+        record_rel,
+        "--task",
+        task,
+        "--base",
+        source.base,
+        "--snapshot",
+        source.commit,
+        "--store",
+        store,
+    )
+    out = _record_tool(
+        source,
+        candidate,
+        "apply",
+        "--candidate",
+        str(candidate),
+        "--record",
+        record_rel,
+        "--run",
+        source.run,
+        "--store",
+        store,
+    )
+    if out:
+        print(out, end="" if out.endswith("\n") else "\n", flush=True)
+
+
+def _is_lock_input(rel: str) -> bool:
+    """Whether ``rel`` is a lock file or a manifest of the candidate build (958-c)."""
+    return (
+        rel in REPLAY_LOCK_FILES
+        or rel in REPLAY_MANIFEST_FILES
+        or PurePosixPath(rel).name == "pyproject.toml"
+    )
+
+
+def _lock_tool(source: ReplaySource, candidate: Path, *args: str) -> None:
+    """Run the main tree's ``tools/lock_intents.py`` with ``args`` in ``candidate``.
+
+    Only the exit code decides: a nonzero exit is a refusal that carries the last
+    ``lock_bad:`` or ``record_bad:`` line the tool printed.
+
+    Raises:
+        Refusal: ``lock_bad:tool_missing``, ``lock_bad:tool:timeout``,
+            ``lock_bad:tool:start``, the tool's last refusal line, or
+            ``lock_bad:tool:exit_<code>`` when it printed none.
+    """
+    tool = source.top / LOCK_INTENTS_TOOL
+    if not tool.is_file():
+        raise Refusal("lock_bad:tool_missing", f"{tool} is not a file in the main tree")
+    env = dict(_git_env(), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(tool), *args],
+            cwd=str(candidate),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=LOCK_TOOL_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise Refusal(
+            "lock_bad:tool:timeout",
+            f"{tool} {args[0]} ran over {LOCK_TOOL_TIMEOUT_S} s",
+        ) from None
+    except OSError as exc:
+        raise Refusal("lock_bad:tool:start", f"cannot run {tool}: {exc}") from None
+    if proc.returncode != 0:
+        out = proc.stdout.decode("utf-8", "replace")
+        reasons = [
+            line.strip()
+            for line in out.splitlines()
+            if line.strip().startswith(LOCK_REASON_PREFIXES)
+        ]
+        detail = proc.stderr.decode("utf-8", "replace").strip()
+        raise Refusal(
+            reasons[-1] if reasons else f"lock_bad:tool:exit_{proc.returncode}",
+            f"{tool} {args[0]} exited {proc.returncode}: {detail[-1000:]}",
+        )
+
+
+def _replay_locks(
+    source: ReplaySource,
+    candidate: Path,
+    parent: str,
+    record_rel: str | None,
+    locks_taken: Sequence[str],
+) -> None:
+    """958-c: write the lock files of C again, when the build needs it.
+
+    It runs when S has a record, S changes a lock or a manifest, or a lock conflicted
+    (and took the side of P). The main tree's tool runs as a child (AG6-D4); only its
+    exit code is read here, and its change list is the ``--out`` file in the run folder
+    (the integration review reads it, 959-c). A record that S carries with no lock
+    change and no conflict needs the tool only when the main tree has it.
+
+    Raises:
+        Refusal: ``lock_bad:tool_missing`` (a lock or manifest change, or a lock
+            conflict, and no tool in the main tree) or a ``_lock_tool`` refusal.
+    """
+    changed, _ = _commit_change_set(candidate, source.base, source.commit)
+    touched = bool(locks_taken) or any(_is_lock_input(rel) for rel in changed)
+    if record_rel is None and not touched:
+        return
+    if not touched and not (source.top / LOCK_INTENTS_TOOL).is_file():
+        return
+    out = source.common / RESULT_LEDGER_FOLDER / source.run / LOCK_CHANGES_NAME
+    args = [
+        "regenerate",
+        "--candidate",
+        str(candidate),
+        "--parent",
+        parent,
+        "--snapshot",
+        source.commit,
+        "--out",
+        str(out),
+    ]
+    if record_rel is not None:
+        args += ["--record", str(candidate / record_rel)]
+    _lock_tool(source, candidate, *args)
+
+
 def _replay_build(source: ReplaySource, *, check_only: bool) -> int:
     """L3: replay S onto P in C, check owns, apply the requests and write the batch.
 
@@ -8313,16 +8767,29 @@ def _replay_build(source: ReplaySource, *, check_only: bool) -> int:
     branch = _replay_branch(top)
     identity = _checked_identity(top)
     candidate = _replay_candidate_path(source.run)
+    locks_taken: list[str] = []
     try:
         _make_replay_candidate(top, candidate, parent, identity)
         try:
-            _replay_onto(candidate, parent, source.base, source.commit)
+            _replay_onto(
+                candidate,
+                parent,
+                source.base,
+                source.commit,
+                take_parent_locks=True,
+                locks_taken=locks_taken,
+            )
         except ReplayConflict as conflict:
+            request = _reconcile_request(source, parent, conflict.paths)
+            hint = (
+                f" A landed run changed them: {request} is the reconcile request."
+                if request is not None
+                else " Resolve the paths in the session and take a new result."
+            )
             raise Refusal(
                 f"land_conflict:{','.join(conflict.paths)}",
                 f"replaying {source.commit} onto {parent} conflicts; nothing is "
-                "written to main. Resolve the paths in the session and take a new "
-                "result.",
+                f"written to main.{hint}",
             ) from None
         violation = _owns_violation(
             candidate,
@@ -8334,8 +8801,21 @@ def _replay_build(source: ReplaySource, *, check_only: bool) -> int:
         )
         if violation is not None:
             raise _replay_owns(violation)
-        applied = _apply_requests(
-            candidate, source.plan, lane=source.slug, generation=source.base[:16]
+        record_rel = f"{source.plan}/{SESSION_RESULT_NAME}"
+        has_record = _replay_tree_file(top, source.commit, record_rel) is not None
+        if has_record:
+            _replay_record(source, candidate, record_rel)
+            applied: list[str] = []
+        else:
+            applied = _apply_requests(
+                candidate, source.plan, lane=source.slug, generation=source.base[:16]
+            )
+        _replay_locks(
+            source,
+            candidate,
+            parent,
+            record_rel if has_record else None,
+            locks_taken,
         )
         tree = _replay_tree(candidate)
         if tree == _git_text(top, "rev-parse", f"{parent}^{{tree}}").strip():
@@ -8701,7 +9181,12 @@ def _replay_sync(source: ReplaySource, batch_file: Path) -> int:
 
 
 def _cmd_land_replay(args: argparse.Namespace) -> int:
-    """``land replay --snapshot <ref> --task <task.md> [--check-only | --sync <batch>]``."""
+    """``land replay --snapshot <ref> --task <task.md> [--check-only | --sync <batch>]``.
+
+    A STOP of the land journal or a land that waits for its sync refuses first
+    (``_land_journal_block``, MEU-953).
+    """
+    _land_journal_block(_repo_dirs(Path.cwd())[1])
     source = _replay_source(str(args.snapshot), str(args.task))
     if args.sync is not None:
         return _replay_sync(source, Path(args.sync))

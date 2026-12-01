@@ -83,6 +83,12 @@ MARKER_RE = re.compile(rb"^(<{7} |={7}\r?$|>{7} )", re.MULTILINE)
 HANDOFF_PREFIX = ".agent/context/handoffs/"
 PLAN_RE = re.compile(r"(docs/execution/plans/[^/]+)/")
 COLLECT_TIMEOUT_S = 600
+
+# MEU-958 (958-d): a lock file is never a conflict. ``prepare`` and ``check`` take the
+# side of P for each of these paths, and a request that names one is refused.
+LOCK_FILES = frozenset(
+    {"uv.lock", "ui/package-lock.json", "mcp-server/package-lock.json"}
+)
 FIXTURE_FOLDERS = frozenset({"tests", "fixtures"})
 FIXTURE_MODULES = frozenset({"pytest", "pytest_asyncio"})
 FIXTURE_NAMES = frozenset({"fixture", "yield_fixture"})
@@ -334,6 +340,11 @@ def _request(path_arg: str) -> Request:
     if not isinstance(paths, list) or not paths:
         _refuse("request_bad", "paths must be a non-empty list")
     rels = tuple(_check_rel(rel) for rel in cast(list[Any], paths))
+    for rel in rels:
+        if rel in LOCK_FILES:
+            _refuse(
+                f"lock_file:{rel}", f"{rel} is a lock file; the build writes it again"
+            )
     one, two = (_side(common, str(run)) for run in cast(list[str], sides))
     return Request(path=path, common=common, base=base, paths=rels, sides=(one, two))
 
@@ -547,7 +558,10 @@ def _prepare(request_arg: str, clone_arg: str) -> int:
     conflicts: list[str] = []
     for change in req.sides[1].changes:
         rel = change.rel
-        result, conflicted = _result(req, clone, change)
+        if rel in LOCK_FILES:
+            result, conflicted = _blob(clone, req.base, rel), False
+        else:
+            result, conflicted = _result(req, clone, change)
         if conflicted:
             conflicts.append(rel)
         _write_file(clone / rel, result)
@@ -623,6 +637,16 @@ def _working_changes(clone: Path, base: str) -> list[str]:
     tracked = _z(_git(clone, "diff", "--no-renames", "--name-only", "-z", base, "--"))
     new = _z(_git(clone, "ls-files", "-z", "--others", "--exclude-standard"))
     return sorted({*tracked, *new} - {REPORT_NAME})
+
+
+def _take_parent_locks(clone: Path, base: str) -> None:
+    """Put each lock file of the clone back to the bytes of P (958-d).
+
+    A lock file is not a conflict and never a part of the reconcile delta: the build
+    writes it again after the land, so a lock the reconciler changed is dropped.
+    """
+    for rel in sorted(LOCK_FILES):
+        _write_file(clone / rel, _blob(clone, base, rel))
 
 
 def _delta(req: Request, clone: Path) -> list[str]:
@@ -951,6 +975,7 @@ def checked(req: Request, clone: Path) -> tuple[str, str | None, list[str]]:
     verdict, session = _report(clone, req)
     if verdict == "cannot_keep_both":
         return verdict, session, []
+    _take_parent_locks(clone, req.base)
     changed = _working_changes(clone, req.base)
     for rel in changed:
         data = _read_file(clone / rel)

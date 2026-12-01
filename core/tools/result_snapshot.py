@@ -62,9 +62,10 @@ Commands (each prints its result lines and returns 0, or prints one refusal line
   its claim is of another record; EA-42).
 * ``scope --run <run> [--gate-run <dir>]`` (I1): reads the ledger and the batch of the
   last ``land replay`` (``<run dir>/replay-batch.json``) and prints one line per item:
-  ``scope_item lock <rel>`` (item 2), ``scope_item record <rel>`` (item 3),
-  ``scope_item correction <rel>`` (item 4), ``scope_item context <plan slug> <rel>``
-  (item 5); item 1 (reconcile) stays empty until MEU-952. Then one line per void review,
+  ``scope_item reconcile <rel>`` (item 1: each delta path, intent and shared test
+  file of the run's ``reconcile.json``, MEU-952), ``scope_item lock <rel>`` (item 2),
+  ``scope_item record <rel>`` (item 3), ``scope_item correction <rel>`` (item 4),
+  ``scope_item context <plan slug> <rel>`` (item 5). Then one line per void review,
   ``void <kind> <reason>[ <paths>]``, which is also written to the event file. With no
   item and no void it prints ``integration_review:none``.
 * ``brief --run <run> --out <file>`` (I2, I4): writes the review prompt (``B..S``,
@@ -77,6 +78,36 @@ Commands (each prints its result lines and returns 0, or prints one refusal line
   ``correction``). Refusals: ``exists`` (the seen record is already there),
   ``dispatch_missing``, ``seen_late``, ``dispatch_claimed`` and ``dispatch_bad``
   as for ``seen``.
+
+MEU-959 (plan 2026-11-11-ag6-land-with-reconcile) adds the two reviews of the land.
+A refused review verdict prints ``review_bad:<reason>`` and returns 2:
+
+* ``worker-brief --run <run> --out <file>`` (959-a): writes the worker review prompt.
+  It holds the line ``range: <B> -> <W>`` and each operation id of the
+  ``session-result.json`` that ``B..W`` changes, and prints ``worker_brief_ok``.
+* ``verdict-check --kind worker|integration --verdict <file> [--record <file>] [--run
+  <run>] [--author-vendor <v> --reviewer-vendor <v>] [--receipt <file>]`` (959-a,
+  959-d): the one reader of a verdict. Reasons: ``operation_unread:<id>``,
+  ``round_cap`` (the session already holds 6 worker review events),
+  ``fallback_receipt`` and ``same_vendor_flag`` (equal vendors), ``verdict``,
+  ``operations_read`` and ``same_vendor_type`` (the verdict has another shape). It
+  prints ``verdict_ok <kind>``. ``review`` runs the same field checks. A new worker
+  ``review [--receipt <file>]`` whose seen commit changes one record keys it as
+  ``{"tree", "record": <authored digest>}`` and runs the same rules: every operation
+  id read, the ledger author vendor against the ``cli`` of the dispatch
+  ``status.json`` (R1-F1, R1-F2). A void cancels each earlier review of its kind and
+  key (R1-F9).
+* ``coverage --run <run>`` (959-c): prints ``review_bad:unreviewed:<path>`` for each
+  scope item path that no live integration review reads, else ``coverage_ok``.
+* ``scope`` prints ``scope_head C=<sha> P=<sha>`` and the five ``scope_list <kind>
+  <count>`` lines before the items of a scope that is not empty; ``brief`` adds a
+  ``lock_change <rel>`` block (the removed and added lines) for each lock item.
+* R1-F3: when the replay land wrote the locks of C again (958-c), the scope and the
+  brief read its change list ``<run dir>/lock-changes.json``. Each lock file whose P
+  and C bytes differ is a lock item, also when S and C agree, and the brief lists each
+  row as ``lock_row <lock file> <package> <version in P> <version in C> <mark>``. A
+  missing list, a list that cannot be read or has another shape, or a list that does
+  not match the locks of P and C is the refusal ``snapshot_bad:lock_changes_bad``.
 """
 
 from __future__ import annotations
@@ -84,6 +115,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import difflib
 import hashlib
 import io
 import json
@@ -101,6 +133,11 @@ from typing import Any, NoReturn, cast
 
 RESULT_PREFIX = "refs/fleet/result/"
 LEDGER_FOLDER = "{{PROJECT_NAME}}-results"
+
+# MEU-952: the reconcile record that ``replay_reconcile.py record`` writes.
+RECONCILE_RECORD_NAME = "reconcile.json"
+
+RECONCILE_RECORD_SCHEMA = "reconcile-record/1"
 ORCH_FOLDER = "{{PROJECT_NAME}}-orch"
 RECEIPTS_ROOT = Path("{{RECEIPTS_DIR}}")
 LEDGER_SCHEMA = "result-ledger/1"
@@ -117,6 +154,10 @@ LEDGER_KEYS = (
 REFUSAL_PREFIX = "snapshot_bad:"
 EXIT_OK = 0
 EXIT_REFUSED = 1
+
+EXIT_REVIEW_BAD = 2
+
+REVIEW_REFUSAL_PREFIX = "review_bad:"
 GIT_TIMEOUT_S = 600
 RUN_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,60}")
 OID_RE = re.compile(r"[0-9a-f]{40}")
@@ -135,6 +176,9 @@ VALUE_OPTIONS = frozenset(
         "--gate-run",
         "--seen",
         "--dispatch-dir",
+        "--record",
+        "--reviewer-vendor",
+        "--receipt",
     }
 )
 # Variables that would point git at another repository, index or config; the identity
@@ -170,6 +214,9 @@ SEEN_SUFFIX = ".seen.json"
 # EA-40 (review R1-F1): the verdict of a review is the final.json that the dispatch
 # wrapper writes in the dispatch folder that the seen record names, after the record.
 DISPATCH_VERDICT = "final.json"
+
+# R1-F2: the status file of the review dispatch; its cli gives the reviewer vendor.
+DISPATCH_STATUS = "status.json"
 # A file time is coarser than _now() (NTFS takes the clock tick, FAT keeps 2 s).
 MTIME_SLACK_S = 2.0
 # EA-41 (review R1-F1, round 4): a seen record is taken before its dispatch starts
@@ -206,6 +253,32 @@ FRONTMATTER_FENCE = "---"
 MARK_KEY_RE = re.compile(r"(status|stop_gate):(?:\s|$)")
 HEADING_RE = re.compile(r"#{1,6} \S")
 PLAN_PATH_RE = re.compile(r"docs/execution/plans/([^/]+)/")
+
+# MEU-959: the worker round cap, the record file and the fallback receipt.
+WORKER_ROUND_CAP = 6
+
+RECORD_NAME = "session-result.json"
+
+RECORD_PATH_RE = re.compile(r"docs/execution/plans/[^/]+/session-result\.json")
+
+RECEIPT_SCHEMA = "review-receipt/1"
+
+RECEIPT_REASONS = frozenset({"rate_limit", "unavailable"})
+
+SCOPE_KINDS = ("reconcile", "lock", "record", "correction", "context")
+
+LOCK_CHANGE_LINE_CAP = 2000
+
+# R1-F3 (958-c, 959-c): the rows of ``lock-changes.json``, the P-to-C package change list
+# that the replay land writes when it builds the locks of C again.
+LOCK_ROW_KEYS = frozenset({"lock", "package", "parent", "candidate", "mark"})
+
+LOCK_ROW_FIELD_RE = re.compile(r"\S+")
+
+LOCK_ROW_MARK_RE = re.compile(r"unexplained|intent:\S+")
+
+# A fixed time makes the commit of the C tree the same object in every call.
+C_COMMIT_DATE = "2000-01-01T00:00:00+0000"
 PLAN_SLUG_RE = re.compile(r"\b(\d{4}-\d\d-\d\d-[a-z0-9][a-z0-9-]*[a-z0-9])\b")
 
 
@@ -221,6 +294,20 @@ class SnapshotRefusal(Exception):
 def _refuse(reason: str, detail: str) -> NoReturn:
     """Raise the refusal ``reason`` with ``detail``."""
     raise SnapshotRefusal(reason, detail)
+
+
+class ReviewBad(Exception):
+    """A refused review verdict: printed as ``review_bad:<reason>``, exit 2 (MEU-959)."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
+def _review_bad(reason: str, detail: str) -> NoReturn:
+    """Raise the review refusal ``reason`` with ``detail``."""
+    raise ReviewBad(reason, detail)
 
 
 # ---------------------------------------------------------------------------
@@ -417,6 +504,14 @@ def _commit_batch() -> ModuleType:
     from tools import commit_batch  # noqa: PLC0415 - only scope, review and brief need it
 
     return commit_batch
+
+
+def _lock_intents() -> ModuleType:
+    """``tools.lock_intents`` (the lock version readers and ``build_rows``, R1-F3)."""
+    _repo_on_path()
+    from tools import lock_intents  # noqa: PLC0415 - only a run with a change list needs it
+
+    return lock_intents
 
 
 def _check_run(run: str) -> str:
@@ -692,22 +787,112 @@ def _review_of(event: Mapping[str, Any], run: str) -> Review:
     )
 
 
+def _event_time(text: object) -> datetime | None:
+    """The UTC time of an event ``recorded`` field; None when it is not a time."""
+    if not isinstance(text, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _void_after(void: Mapping[str, Any], review: Review) -> bool:
+    """True when the void was recorded after the review (both of other runs).
+
+    The ``recorded`` times are compared as UTC times; when one of them cannot be read
+    as a time, the texts are compared.
+    """
+    void_time, review_time = (
+        _event_time(void.get("recorded")),
+        _event_time(review.recorded),
+    )
+    if void_time is not None and review_time is not None:
+        return void_time > review_time
+    return str(void.get("recorded")) > review.recorded
+
+
+def _session_voids(common: Path, session: str) -> list[tuple[str, int, dict[str, Any]]]:
+    """(run, file index, event) of each void event over every run of ``session``.
+
+    Raises:
+        SnapshotRefusal: ``ledger_bad`` or ``events_bad``.
+    """
+    return [
+        (result.run, index, event)
+        for result in _session_results(common, session)
+        for index, event in enumerate(_read_events(common, result.run))
+        if event.get("event") == EVENT_VOID
+    ]
+
+
+def _live_reviews(common: Path, session: str) -> list[Review]:
+    """R1-F9: the reviews of ``session`` that no void cancels, over every run.
+
+    A void of a kind cancels each earlier review of that kind whose key equals the
+    void's ``voided`` key: in the same run, a review above the void in the event file;
+    in another run, a review recorded before the void. This is the one reader of the
+    live reviews of a session (scope, coverage, ``recorded_reviews``).
+
+    Raises:
+        SnapshotRefusal: ``ledger_bad`` or ``events_bad``.
+    """
+    reviews: list[tuple[str, int, Review]] = []
+    voids: list[tuple[str, int, dict[str, Any]]] = []
+    for result in _session_results(common, session):
+        for index, event in enumerate(_read_events(common, result.run)):
+            if event.get("event") == EVENT_REVIEW:
+                reviews.append((result.run, index, _review_of(event, result.run)))
+            elif event.get("event") == EVENT_VOID:
+                voids.append((result.run, index, event))
+    live: list[Review] = []
+    for run, index, review in reviews:
+        cancelled = any(
+            void.get("kind") == review.kind
+            and void.get("voided") == review.key
+            and (void_index > index if void_run == run else _void_after(void, review))
+            for void_run, void_index, void in voids
+        )
+        if not cancelled:
+            live.append(review)
+    return live
+
+
 def _session_reviews(common: Path, session: str) -> dict[str, Review]:
-    """The latest review of each kind over every run of ``session``.
+    """The latest live review of each kind over every run of ``session``.
 
     The latest is the review whose input was seen last (EA-39): a review of an older
     tree that is recorded later does not take the place of a review of a newer tree.
+    A review that a void cancels is not live (R1-F9, ``_live_reviews``).
+
+    Raises:
+        SnapshotRefusal: ``ledger_bad`` or ``events_bad``.
     """
     latest: dict[str, Review] = {}
-    for result in _session_results(common, session):
-        for event in _read_events(common, result.run):
-            if event.get("event") != EVENT_REVIEW:
-                continue
-            review = _review_of(event, result.run)
-            held = latest.get(review.kind)
-            if held is None or review.order() > held.order():
-                latest[review.kind] = review
+    for review in _live_reviews(common, session):
+        held = latest.get(review.kind)
+        if held is None or review.order() > held.order():
+            latest[review.kind] = review
     return latest
+
+
+def _check_not_voided(
+    common: Path, session: str, kind: str, key: Mapping[str, str]
+) -> None:
+    """R1-F9: a verdict recorded again does not bring back a key that a void cancelled.
+
+    Raises:
+        SnapshotRefusal: ``review_void`` (a void of ``kind`` in the session names the
+        key), ``ledger_bad`` or ``events_bad``.
+    """
+    for run, _index, void in _session_voids(common, session):
+        if void.get("kind") == kind and void.get("voided") == dict(key):
+            _refuse(
+                "review_void",
+                f"the {kind} review key {dict(key)} was voided in run {run} "
+                f"({void.get('reason')}); a new review dispatch must read the input",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -814,6 +999,29 @@ class Void:
 
 
 @dataclass(frozen=True)
+class LockRow:
+    """One P-to-C row of ``lock-changes.json`` (958-c): lock id, package, versions, mark.
+
+    ``rel`` is the lock file of ``lock``; a version is ``-`` where P or C has none; the
+    mark is ``intent:<id>`` (a dependency intent of the record) or ``unexplained``.
+    """
+
+    lock: str
+    rel: str
+    package: str
+    parent: str
+    candidate: str
+    mark: str
+
+    def line(self) -> str:
+        """``lock_row <lock file> <package> <version in P> <version in C> <mark>``."""
+        return (
+            f"lock_row {self.rel} {self.package} {self.parent} {self.candidate} "
+            f"{self.mark}"
+        )
+
+
+@dataclass(frozen=True)
 class Scope:
     """What of C no reviewer read, for one run."""
 
@@ -829,31 +1037,187 @@ class Scope:
     context: list[Landed]
     # The plan of the worker review when it is not the plan of the replay (EA-39).
     worker_plan: str | None = None
+    # Item 1: the paths of the run's reconcile record (MEU-952), sorted and unique.
+    reconcile: tuple[str, ...] = ()
+    # R1-F3: the rows of ``lock-changes.json``, or None when the replay land wrote none.
+    lock_rows: tuple[LockRow, ...] | None = None
 
     def item_lines(self) -> list[str]:
-        """The ``scope_item`` lines, items 2 to 5 in order (item 1 waits for MEU-952)."""
-        lines = [f"scope_item lock {rel}" for rel in self.locks]
+        """The ``scope_item`` lines, items 1 to 5 in order."""
+        lines = [f"scope_item reconcile {rel}" for rel in self.reconcile]
+        lines += [f"scope_item lock {rel}" for rel in self.locks]
         lines += [f"scope_item record {rel}" for rel in self.records]
         lines += [f"scope_item correction {rel}" for rel in self.corrections]
         for landed in self.context:
             lines += [f"scope_item context {landed.slug} {rel}" for rel in landed.paths]
         return lines
 
+    def list_lines(self) -> list[str]:
+        """The ``scope_list <kind> <count>`` lines in the order of ``SCOPE_KINDS``."""
+        counts = {
+            "reconcile": len(self.reconcile),
+            "lock": len(self.locks),
+            "record": len(self.records),
+            "correction": len(self.corrections),
+            "context": sum(len(landed.paths) for landed in self.context),
+        }
+        return [f"scope_list {kind} {counts[kind]}" for kind in SCOPE_KINDS]
 
-def _lock_items(top: Path, s_tree: str, replay: Replay) -> list[str]:
-    """Item 2: each ``uv.lock`` or ``package-lock.json`` whose S and C bytes differ."""
+    def item_paths(self) -> list[str]:
+        """Each repository path of the five items, in item order, without repeats."""
+        paths = [*self.reconcile, *self.locks, *self.records, *self.corrections]
+        for landed in self.context:
+            paths += landed.paths
+        return list(dict.fromkeys(paths))
+
+    def has_live_integration(self) -> bool:
+        """True when a recorded integration review still matches P and the C tree."""
+        if self.integration is None:
+            return False
+        current = {"parent": self.replay.parent, "tree": self.replay.tree}
+        return _key_void(self.integration.key, current) is None
+
+
+def _lock_items(
+    top: Path,
+    s_tree: str,
+    replay: Replay,
+    rows: tuple[LockRow, ...] | None = None,
+) -> list[str]:
+    """Item 2: each ``uv.lock`` or ``package-lock.json`` whose S and C bytes differ.
+
+    When the replay land wrote the locks of C again (``rows`` is not None, R1-F3), each
+    lock file of the build whose P and C bytes differ and each lock file of a row is an
+    item too, also when its S and C bytes agree.
+    """
     names: set[str] = set(replay.files)
     for treeish in (s_tree, replay.parent):
         names.update(
             _z_list(_git_bytes(top, "ls-tree", "-r", "-z", "--name-only", treeish))
         )
-    found: list[str] = []
+    found: set[str] = set()
     for rel in sorted(names):
         if PurePosixPath(rel).name not in LOCK_NAMES:
             continue
         if _blob(top, s_tree, rel) != replay.landed(top, rel):
-            found.append(rel)
-    return found
+            found.add(rel)
+    if rows is not None:
+        for rel in _lock_intents().LOCK_FILES.values():
+            if _blob(top, replay.parent, rel) != replay.landed(top, rel):
+                found.add(str(rel))
+        found.update(row.rel for row in rows)
+    return sorted(found)
+
+
+def _locks_rebuilt(top: Path, result: Result, replay: Replay) -> bool:
+    """Whether the replay land wrote the locks of C again (958-c, lanes ``_replay_locks``).
+
+    It does so when ``B..S`` changes a lock file or a manifest (a lock conflict implies
+    one), or when S holds the plan's record and the main tree has the lock tool.
+    """
+    lanes = _lanes()
+    changed = _changed_paths(top, result.base, result.commit)
+    if any(lanes._is_lock_input(rel) for rel in changed):  # noqa: SLF001
+        return True
+    record = f"{PLANS_DIR}/{replay.plan}/{lanes.SESSION_RESULT_NAME}"
+    return (
+        _blob(top, result.commit, record) is not None
+        and (top / lanes.LOCK_INTENTS_TOOL).is_file()
+    )
+
+
+def _lock_row(item: object, path: Path, files: Mapping[str, str]) -> LockRow:
+    """One checked row of ``path``: the five string fields, a known lock, a known mark.
+
+    Raises:
+        SnapshotRefusal: ``lock_changes_bad``.
+    """
+    if not isinstance(item, dict):
+        _refuse("lock_changes_bad", f"{path} holds a row that is not an object")
+    raw = cast(dict[str, object], item)
+    if set(raw) != LOCK_ROW_KEYS:
+        _refuse(
+            "lock_changes_bad",
+            f"{path} holds a row with the keys {sorted(raw)}, not {sorted(LOCK_ROW_KEYS)}",
+        )
+    fields: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(value, str) or not LOCK_ROW_FIELD_RE.fullmatch(value):
+            _refuse(
+                "lock_changes_bad", f"{path} holds a row with a bad {key}: {value!r}"
+            )
+        fields[key] = value
+    if fields["lock"] not in files:
+        _refuse("lock_changes_bad", f"{path} names the unknown lock {fields['lock']!r}")
+    if not LOCK_ROW_MARK_RE.fullmatch(fields["mark"]):
+        _refuse("lock_changes_bad", f"{path} holds the bad mark {fields['mark']!r}")
+    return LockRow(
+        lock=fields["lock"],
+        rel=files[fields["lock"]],
+        package=fields["package"],
+        parent=fields["parent"],
+        candidate=fields["candidate"],
+        mark=fields["mark"],
+    )
+
+
+def _lock_rows(
+    top: Path, common: Path, result: Result, replay: Replay
+) -> tuple[LockRow, ...] | None:
+    """R1-F3: the rows of the run's ``lock-changes.json``; None when the land wrote none.
+
+    The file is the ``--out`` list of ``lock_intents.py regenerate`` that the replay land
+    writes into the run folder (958-c). Its rows must be the package versions that
+    change from the locks of P to the locks of C, so a list of another replay is refused.
+
+    Raises:
+        SnapshotRefusal: ``lock_changes_bad`` (the land wrote the locks again and the file
+            is missing, or it cannot be read, has another shape, or does not match the
+            locks of P and C) or ``git_failed``.
+    """
+    lanes = _lanes()
+    path = common / LEDGER_FOLDER / result.run / lanes.LOCK_CHANGES_NAME
+    if not path.is_file():
+        if _locks_rebuilt(top, result, replay):
+            _refuse(
+                "lock_changes_bad",
+                f"the replay land wrote the locks of C again but {path} is missing; run "
+                "lanes.py land replay --check-only again",
+            )
+        return None
+    try:
+        data: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _refuse("lock_changes_bad", f"cannot read {path}: {exc}")
+    if not isinstance(data, list):
+        _refuse("lock_changes_bad", f"{path} is not a JSON list of rows")
+    li = _lock_intents()
+    files: Mapping[str, str] = li.LOCK_FILES
+    rows = tuple(_lock_row(item, path, files) for item in cast(list[object], data))
+    try:
+        before = {
+            lock: li.lock_versions(lock, _blob(top, replay.parent, rel))
+            for lock, rel in files.items()
+        }
+        after = {
+            lock: li.lock_versions(lock, replay.landed(top, rel))
+            for lock, rel in files.items()
+        }
+    except li.LockBad as exc:
+        _refuse("lock_changes_bad", f"the locks of P or C do not parse: {exc}")
+    expected = sorted(
+        (row.lock, row.package, row.in_parent, row.in_candidate)
+        for row in li.build_rows([], before, after)
+    )
+    got = sorted((row.lock, row.package, row.parent, row.candidate) for row in rows)
+    if got != expected:
+        _refuse(
+            "lock_changes_bad",
+            f"{path} does not hold the package changes from the locks of P "
+            f"{replay.parent} to the locks of C (tree {replay.tree}); run lanes.py land "
+            "replay --check-only again",
+        )
+    return rows
 
 
 def _write_entry(root: Path, rel: str, data: bytes | None) -> None:
@@ -1120,6 +1484,35 @@ def _handoff_derived_only(old: str, new: str) -> bool:
     return True
 
 
+def _authored_digest(data: Mapping[str, object]) -> str:
+    """The sha256 of the authored part of a record: every key but ``derived``.
+
+    The same canonical JSON as ``session_result._digest``, which keys a worker review.
+    """
+    authored = {key: value for key, value in data.items() if key != "derived"}
+    text = json.dumps(
+        authored, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _record_object(raw: bytes) -> dict[str, object] | None:
+    """The JSON object of the record bytes ``raw``; None when they are not one."""
+    try:
+        data: object = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return cast(dict[str, object], data) if isinstance(data, dict) else None
+
+
+def _record_derived_only(before: bytes, after: bytes) -> bool:
+    """True when two record files differ only in ``derived`` (equal authored digest)."""
+    old, new = _record_object(before), _record_object(after)
+    if old is None or new is None:
+        return False
+    return _authored_digest(old) == _authored_digest(new)
+
+
 def _derived_only(
     rel: str,
     before: bytes | None,
@@ -1127,18 +1520,29 @@ def _derived_only(
     *,
     plan: str,
     handoffs: Iterable[str],
+    record_route: bool = False,
 ) -> bool:
-    """True when the change of ``rel`` from W to S is one of the EA-6 exceptions."""
+    """True when the change of ``rel`` from W to S is one of the allowed exceptions.
+
+    The old route keeps the EA-6 exceptions. On ``record_route`` (959-b) only three
+    changes are allowed: the new reflection file, the ``derived`` field of the plan's
+    ``session-result.json`` (its authored digest stays) and the status marks of
+    ``task.md``. A handoff or ``implementation-plan.md`` change is not allowed there.
+    """
     if rel == f"{REFLECTIONS_DIR}/{plan}-reflection.md":
         return before is None
     if before is None or after is None:
         return False
+    if record_route and rel == f"{PLANS_DIR}/{plan}/{RECORD_NAME}":
+        return _record_derived_only(before, after)
     try:
         old, new = before.decode("utf-8"), after.decode("utf-8")
     except UnicodeDecodeError:
         return False
     if rel == f"{PLANS_DIR}/{plan}/task.md":
         return _marks_only(old, new, status_cells=True)
+    if record_route:
+        return False
     if rel == f"{PLANS_DIR}/{plan}/implementation-plan.md":
         return _marks_only(old, new, status_cells=False)
     if rel in handoffs:
@@ -1152,6 +1556,8 @@ def _correction_items(top: Path, plan: str, w_tree: str, s_tree: str) -> list[st
     if not paths:
         return []
     handoffs = _handoff_rels(top, plan, s_tree)
+    # A plan whose W holds a session record is on the record route (959-b).
+    record_route = _blob(top, w_tree, f"{PLANS_DIR}/{plan}/{RECORD_NAME}") is not None
     return [
         rel
         for rel in paths
@@ -1161,6 +1567,7 @@ def _correction_items(top: Path, plan: str, w_tree: str, s_tree: str) -> list[st
             _blob(top, s_tree, rel),
             plan=plan,
             handoffs=handoffs,
+            record_route=record_route,
         )
     ]
 
@@ -1194,11 +1601,54 @@ def _landed(top: Path, base: str, parent: str) -> list[Landed]:
     return landed
 
 
+def _reconcile_items(common: Path, run: str) -> tuple[str, ...]:
+    """Item 1: the delta, intents and shared test files of the run's reconcile record.
+
+    A run with no ``<common>/{{PROJECT_NAME}}-results/<run>/reconcile.json`` has no item 1.
+
+    Raises:
+        SnapshotRefusal: ``reconcile_bad`` (the record cannot be read, or it is not a
+            ``reconcile-record/1`` of the role ``reconciler`` for this run, or a path
+            is not a repository-relative string).
+    """
+    path = common / LEDGER_FOLDER / run / RECONCILE_RECORD_NAME
+    if not path.is_file():
+        return ()
+    try:
+        data: object = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _refuse("reconcile_bad", f"cannot read {path}: {exc}")
+    record = cast(dict[str, Any], data) if isinstance(data, dict) else {}
+    if (
+        record.get("schema") != RECONCILE_RECORD_SCHEMA
+        or record.get("role") != "reconciler"
+        or record.get("run") != run
+    ):
+        _refuse("reconcile_bad", f"{path} is not the reconcile record of {run}")
+    found: set[str] = set()
+    for key in ("delta", "intents", "tests"):
+        values = record.get(key)
+        if not isinstance(values, list):
+            _refuse("reconcile_bad", f"{path} key {key!r} is not a list")
+        for rel in cast(list[object], values):
+            if (
+                not isinstance(rel, str)
+                or not rel
+                or rel.startswith("/")
+                or "\\" in rel
+                or ".." in rel.split("/")
+            ):
+                _refuse("reconcile_bad", f"{path} holds the path {rel!r}")
+            found.add(rel)
+    return tuple(sorted(found))
+
+
 def _scope_of(run_arg: str) -> Scope:
     """The scope of ``run`` in the main repository of the working folder (I1).
 
     Raises:
-        SnapshotRefusal: the ledger, replay, event, record and git refusals.
+        SnapshotRefusal: the ledger, replay, event, record and git refusals, and
+            ``lock_changes_bad`` (R1-F3).
     """
     run = _check_run(run_arg)
     main = Path.cwd()
@@ -1220,6 +1670,7 @@ def _scope_of(run_arg: str) -> Scope:
     )
     if not OID_RE.fullmatch(w_tree):
         _refuse("events_bad", f"the worker review of {worker} has no 40-hex tree key")
+    lock_rows = _lock_rows(top, common, result, replay)
     return Scope(
         worker_plan=worker_plan,
         top=top,
@@ -1228,10 +1679,12 @@ def _scope_of(run_arg: str) -> Scope:
         replay=replay,
         worker=worker,
         integration=reviews.get("integration"),
-        locks=_lock_items(top, result.tree, replay),
+        locks=_lock_items(top, result.tree, replay, lock_rows),
+        lock_rows=lock_rows,
         records=_record_items(top, result, replay),
         corrections=_correction_items(top, replay.plan, w_tree, result.tree),
         context=_landed(top, result.base, replay.parent),
+        reconcile=_reconcile_items(common, run),
     )
 
 
@@ -1393,7 +1846,10 @@ def _interfaces(top: Path, landed: Landed) -> list[str]:
 
 
 def _c_commit(scope: Scope) -> str:
-    """A commit of the C tree on P (no ref), the right side of the range-diff."""
+    """A commit of the C tree on P (no ref), the right side of the range-diff.
+
+    The commit time is fixed, so ``scope`` and ``brief`` name the same C.
+    """
     commit = _git(
         scope.top,
         "-c",
@@ -1404,6 +1860,10 @@ def _c_commit(scope: Scope) -> str:
         scope.replay.parent,
         "-m",
         f"result {scope.result.run}",
+        extra_env={
+            "GIT_AUTHOR_DATE": C_COMMIT_DATE,
+            "GIT_COMMITTER_DATE": C_COMMIT_DATE,
+        },
     )
     if not OID_RE.fullmatch(commit):
         _refuse("git_failed", f"git commit-tree of the C tree gave {commit!r}")
@@ -1427,6 +1887,62 @@ def _deltas(scope: Scope) -> list[tuple[str, str | None]]:
     return deltas
 
 
+def _lock_changes(scope: Scope) -> list[str]:
+    """Item 2 detail (959-c): per lock file ``lock_change <rel>`` and its changed lines.
+
+    The lines are the removed (``-``) and added (``+``) lines of the file from S to C,
+    cut at ``LOCK_CHANGE_LINE_CAP`` lines per file. A lock file that the replay land
+    wrote again with the bytes of S gets a note in place of the empty block (R1-F3).
+    """
+    lines: list[str] = []
+    for rel in scope.locks:
+        old = _blob(scope.top, scope.result.tree, rel) or b""
+        new = scope.replay.landed(scope.top, rel) or b""
+        diff = difflib.unified_diff(
+            old.decode("utf-8", "replace").splitlines(),
+            new.decode("utf-8", "replace").splitlines(),
+            lineterm="",
+            n=0,
+        )
+        changed = [
+            line
+            for line in diff
+            if line[:1] in "+-" and not line.startswith(("+++", "---"))
+        ]
+        if not changed:
+            lines += [
+                f"lock_change {rel}",
+                "S and C hold the same lines of this file: it changes from P to C only "
+                "(see the package rows above).",
+                "",
+            ]
+            continue
+        shown = changed[:LOCK_CHANGE_LINE_CAP]
+        lines += [f"lock_change {rel}", "```diff", *shown]
+        if len(changed) > len(shown):
+            lines.append(f"... {len(changed) - len(shown)} more changed lines")
+        lines += ["```", ""]
+    return lines
+
+
+def _lock_row_lines(rows: tuple[LockRow, ...]) -> list[str]:
+    """Item 2 detail (R1-F3): the section of the P-to-C rows of ``lock-changes.json``."""
+    return [
+        "## Lock package changes (P to C)",
+        "",
+        "The replay land wrote the lock files of C again (`lock-changes.json`). Each",
+        "row is `lock_row <lock file> <package> <version in P> <version in C> <mark>`;",
+        "`-` is no version. The mark `intent:<id>` names the dependency intent of the",
+        "record that asks for the change: check that the change matches it. The mark",
+        "`unexplained` names a change that no intent asks for: judge whether it is safe.",
+        "",
+        "```text",
+        *([row.line() for row in rows] or ["lock_rows none"]),
+        "```",
+        "",
+    ]
+
+
 def _prompt(scope: Scope, c_commit: str, range_diff: str) -> str:
     """The review prompt text (I2)."""
     result, replay = scope.result, scope.replay
@@ -1443,6 +1959,12 @@ def _prompt(scope: Scope, c_commit: str, range_diff: str) -> str:
         "",
         *([f"- {line}" for line in items] or ["- None: items 1 to 5 are empty."]),
         "",
+        *(_lock_row_lines(scope.lock_rows) if scope.lock_rows is not None else []),
+        *(
+            ["## Lock file changes (S to C)", "", *_lock_changes(scope)]
+            if scope.locks
+            else []
+        ),
         "## Range-diff B..S against P..C",
         "",
         "```text",
@@ -2060,12 +2582,16 @@ def _seen_key(
     kind: str,
     result: Result,
     seen: Mapping[str, object],
-) -> dict[str, str]:
+) -> tuple[dict[str, str], tuple[str, bytes, dict[str, object]] | None]:
     """The review key that an unused seen record gives, after its checks (EA-39).
 
     A worker record must be of the run's clone and B, and its commit must be in the
     main repository with the recorded tree on B. An integration record must be of
     the run and of the plan of its replay batch.
+
+    R1-F1: when the seen commit changes one ``session-result.json``, the worker key
+    also holds ``record``, the authored digest of that record (the digest of
+    ``session_result._digest``), and the record is returned with the key.
 
     Raises:
         SnapshotRefusal: ``seen_bad``, the ``_replay`` refusals, ``git_failed``.
@@ -2085,7 +2611,7 @@ def _seen_key(
             and OID_RE.fullmatch(tree)
         ):
             _refuse("seen_bad", f"{where} names no 40-hex parent and tree")
-        return {"parent": parent, "tree": tree}
+        return {"parent": parent, "tree": tree}, None
     ledger = _read_ledger(_ledger_path(common, run))
     if not _same_folder(seen.get("clone"), ledger["clone"]):
         _refuse(
@@ -2108,7 +2634,44 @@ def _seen_key(
     parents = _git(top, "rev-list", "--parents", "-n", "1", commit).split()[1:]
     if held_tree != tree or parents != [result.base]:
         _refuse("seen_bad", f"{ref} is not the tree {tree} on B {result.base}")
-    return {"tree": tree}
+    record = _seen_record(top, result.base, commit)
+    if record is None:
+        return {"tree": tree}, None
+    return {"tree": tree, "record": _authored_digest(record[2])}, record
+
+
+def _seen_record(
+    top: Path, base: str, commit: str
+) -> tuple[str, bytes, dict[str, object]] | None:
+    """R1-F1: (path, bytes, object) of the one record that ``base..commit`` changes.
+
+    None when the seen commit changes no ``session-result.json``.
+
+    Raises:
+        SnapshotRefusal: ``seen_bad`` (it changes more than one record, deletes a
+            record or holds a record that is not a JSON object), ``git_failed``.
+    """
+    changed = [
+        rel
+        for rel in _changed_paths(top, base, commit)
+        if RECORD_PATH_RE.fullmatch(rel)
+    ]
+    if not changed:
+        return None
+    if len(changed) > 1:
+        _refuse(
+            "seen_bad",
+            f"the seen commit {commit} changes {len(changed)} records "
+            f"({', '.join(changed)}); a worker review reads one record",
+        )
+    rel = changed[0]
+    raw = _blob(top, commit, rel)
+    if raw is None:
+        _refuse("seen_bad", f"the seen commit {commit} deletes the record {rel}")
+    data = _record_object(raw)
+    if data is None:
+        _refuse("seen_bad", f"the record {rel} of {commit} is not a JSON object")
+    return rel, raw, data
 
 
 def _dispatch_use(common: Path, path: Path) -> str | None:
@@ -2249,15 +2812,75 @@ def _check_claim(common: Path, folder: Path, seen_path: Path) -> None:
         )
 
 
+def _author_vendor_of(result: Result) -> str:
+    """R1-F2: the author vendor of the run, from its ledger.
+
+    Raises:
+        ReviewBad: ``vendor`` (the ledger names no author vendor).
+    """
+    if result.author_vendor is None:
+        _review_bad("vendor", f"the ledger of run {result.run} names no author_vendor")
+    return result.author_vendor
+
+
+def _reviewer_vendor_of(seen: Mapping[str, object]) -> str:
+    """R1-F2: the reviewer vendor, from the ``cli`` of the dispatch ``status.json``.
+
+    Raises:
+        ReviewBad: ``vendor`` (the seen record names no dispatch folder, or its
+            status file is missing or names no known cli).
+    """
+    folder = seen.get("dispatch_dir")
+    if not isinstance(folder, str) or not folder:
+        _review_bad("vendor", "the seen record names no dispatch folder")
+    status = Path(folder) / DISPATCH_STATUS
+    try:
+        return _status_vendor(str(status))
+    except SnapshotRefusal as exc:
+        _review_bad("vendor", f"no reviewer vendor from {status.as_posix()}: {exc}")
+
+
+def _review_vendors(
+    result: Result, seen: Mapping[str, object], required: bool
+) -> tuple[str | None, str | None]:
+    """R1-F2: (author vendor, reviewer vendor) of a new review, for the vendor rule.
+
+    A review of a record (``required``) needs both vendors. A review of no record
+    takes both when both can be derived, else neither: the MEU-950 and EA-39 reviews
+    (``test_integration_review_scope``) have no dispatch ``status.json``.
+
+    Raises:
+        ReviewBad: ``vendor`` (``required`` and a vendor cannot be derived).
+    """
+    if required:
+        return _author_vendor_of(result), _reviewer_vendor_of(seen)
+    try:
+        return _author_vendor_of(result), _reviewer_vendor_of(seen)
+    except ReviewBad:
+        return None, None
+
+
 def _review(
-    run_arg: str, kind: str, verdict_arg: str, seen_arg: str | None = None
+    run_arg: str,
+    kind: str,
+    verdict_arg: str,
+    seen_arg: str | None = None,
+    receipt_arg: str | None = None,
 ) -> int:
     """I3 ``review``: record a verdict read from disk as a review of the run.
 
     The key is the input that the review saw, from its seen record (EA-39); a seen
     record keys one verdict, the ``final.json`` of its dispatch folder (EA-40). Without
     a seen record, only a verdict recorded before in the session is taken, with its
-    first key (EA-37).
+    first key (EA-37). A key that a void cancelled is not taken again (R1-F9).
+
+    R1-F2: a new worker review of a seen commit that changes a record passes the rules
+    of ``verdict-check`` (``_check_review_rules``): every operation id of the record is
+    read, and the author vendor of the ledger and the reviewer vendor of the dispatch
+    ``status.json`` follow the vendor rule (``receipt_arg`` is the fallback receipt).
+    Each review call, worker or integration, with or without a record (probe J), needs
+    the receipt for ``same_vendor: true`` and checks a given receipt; a review of no
+    record applies the vendor rule when both vendors can be derived.
     """
     run = _check_run(run_arg)
     if kind not in REVIEW_KINDS:
@@ -2270,6 +2893,16 @@ def _review(
     else:
         plans = frozenset({_replay(top, common, run).plan})
     path, digest, verdict = _read_verdict(verdict_arg, plans)
+    read, flag = _check_verdict_fields(verdict)  # 959: the one reader of the new fields
+    if (
+        kind == "worker"
+        and _bound_review(common, result.session, kind, path, digest) is None
+        and _worker_review_count(common, result.session) >= WORKER_ROUND_CAP
+    ):
+        _review_bad(
+            "round_cap",
+            f"the session {result.session} holds {WORKER_ROUND_CAP} worker reviews",
+        )
     seen_field: dict[str, str] | None = None
     key: dict[str, str]
     reviewed_at: str | None
@@ -2278,11 +2911,22 @@ def _review(
         seen_field = {"path": seen_path.as_posix(), "sha256": seen_digest}
         used = _seen_use(common, result.session, seen_path, seen_digest)
         if used is None:
-            key = _seen_key(top, common, run, kind, result, seen)
+            key, record = _seen_key(top, common, run, kind, result, seen)
             _check_dispatch(common, seen, path, seen_path)  # EA-40, EA-42
+            author, reviewer = _review_vendors(result, seen, record is not None)
+            _check_review_rules(  # R1-F2: each new review, with or without a record
+                read,
+                flag,
+                None if record is None else _record_operation_ids(record[1], record[0]),
+                author,
+                reviewer,
+                receipt_arg,
+            )
             reviewed_at = str(seen["taken"])
         elif used[0].kind == kind and _same_file(used[1].get("verdict"), path, digest):
             key, reviewed_at = dict(used[0].key), used[0].reviewed_at
+            _check_review_rules(read, flag, None, None, None, receipt_arg)
+            _check_not_voided(common, result.session, kind, key)
         else:
             _refuse(
                 "seen_used",
@@ -2299,6 +2943,8 @@ def _review(
                 "review dispatch",
             )
         key, reviewed_at = dict(bound.key), bound.reviewed_at
+        _check_review_rules(read, flag, None, None, None, receipt_arg)
+        _check_not_voided(common, result.session, kind, key)
         print(
             f"review_kept {run} {kind}: the verdict {path.name} was recorded for run "
             f"{bound.run}; its key stays until a new verdict is recorded",
@@ -2337,9 +2983,284 @@ def _scope(run_arg: str, gate_arg: str | None) -> int:
     scope = _scope_of(run_arg)
     voids = _voids(scope, Path(gate_arg) if gate_arg else None)
     _log_voids(scope, voids)
-    lines = scope.item_lines() + [void.line() for void in voids]
+    items = scope.item_lines()
+    head: list[str] = []
+    if items:  # 959-c: a scope that is not empty names C and P, then counts each list
+        head = [
+            f"scope_head C={_c_commit(scope)} P={scope.replay.parent}",
+            *scope.list_lines(),
+        ]
+    lines = head + items + [void.line() for void in voids]
     for line in lines or [NO_SCOPE]:
         print(line)
+    return EXIT_OK
+
+
+def _load_json_object(path: Path, reason: str, what: str) -> dict[str, object]:
+    """The JSON object in the file ``path``.
+
+    Raises:
+        ReviewBad: ``reason`` when the file cannot be read or is not a JSON object.
+    """
+    try:
+        data: object = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _review_bad(reason, f"cannot read the {what} {path}: {exc}")
+    if not isinstance(data, dict):
+        _review_bad(reason, f"the {what} {path} is not a JSON object")
+    return cast(dict[str, object], data)
+
+
+def _check_verdict_fields(
+    verdict: Mapping[str, object],
+) -> tuple[list[str] | None, bool | None]:
+    """The new fields of a verdict (959-a, 959-d): ``operations_read``, ``same_vendor``.
+
+    ``operations_read`` is a list of unique, non-empty strings; ``same_vendor`` is a
+    boolean. An absent field is None.
+
+    Raises:
+        ReviewBad: ``operations_read`` or ``same_vendor_type`` (another shape).
+    """
+    read: list[str] | None = None
+    raw = verdict.get("operations_read")
+    if "operations_read" in verdict:
+        if not isinstance(raw, list) or not all(
+            isinstance(item, str) and item for item in cast(list[object], raw)
+        ):
+            _review_bad("operations_read", "operations_read is not a list of ids")
+        read = [str(item) for item in cast(list[object], raw)]
+        if len(set(read)) != len(read):
+            _review_bad("operations_read", "operations_read repeats an id")
+    flag: bool | None = None
+    if "same_vendor" in verdict:
+        held = verdict["same_vendor"]
+        if not isinstance(held, bool):
+            _review_bad("same_vendor_type", f"same_vendor is {held!r}, not a boolean")
+        flag = held
+    return read, flag
+
+
+def _record_operation_ids(raw: bytes, where: str) -> list[str]:
+    """The ids of the ``operations`` of the record bytes ``raw``.
+
+    Raises:
+        SnapshotRefusal: ``record_bad`` (not a JSON object with ``operations``, a list
+            of objects that each hold a string ``id``).
+    """
+    record = _record_object(raw)
+    operations = record.get("operations") if record is not None else None
+    if not isinstance(operations, list):
+        _refuse("record_bad", f"{where} is not a record with an operations list")
+    ids: list[str] = []
+    for operation in cast(list[object], operations):
+        ident = (
+            cast(dict[str, object], operation).get("id")
+            if isinstance(operation, dict)
+            else None
+        )
+        if not isinstance(ident, str) or not ident:
+            _refuse("record_bad", f"{where} holds an operation with no string id")
+        ids.append(ident)
+    return ids
+
+
+def _worker_review_count(common: Path, session: str) -> int:
+    """The number of worker review events over every run of ``session``."""
+    return sum(
+        1
+        for result in _session_results(common, session)
+        for event in _read_events(common, result.run)
+        if event.get("event") == EVENT_REVIEW and event.get("kind") == "worker"
+    )
+
+
+def _check_receipt(receipt_arg: str | None) -> None:
+    """The fallback receipt: ``review-receipt/1`` with a rate-limit or unavailable reason.
+
+    Raises:
+        ReviewBad: ``fallback_receipt`` (missing, unreadable or of another content).
+    """
+    if receipt_arg is None:
+        _review_bad(
+            "fallback_receipt",
+            "a same-vendor review needs --receipt, the rate-limit or unavailability "
+            "receipt",
+        )
+    receipt = _load_json_object(Path(receipt_arg), "fallback_receipt", "receipt")
+    if receipt.get("schema") != RECEIPT_SCHEMA or receipt.get("reason") not in (
+        RECEIPT_REASONS
+    ):
+        _review_bad(
+            "fallback_receipt",
+            f"{receipt_arg} is not a {RECEIPT_SCHEMA} receipt with the reason "
+            f"{' or '.join(sorted(RECEIPT_REASONS))}",
+        )
+
+
+def _verdict_check(
+    kind: str,
+    verdict_arg: str,
+    record_arg: str | None,
+    run_arg: str | None,
+    author_vendor: str | None,
+    reviewer_vendor: str | None,
+    receipt_arg: str | None,
+) -> int:
+    """959-a and 959-d ``verdict-check``: the one reader of a review verdict.
+
+    It reads the verdict file, then checks the verdict, the new fields, each operation
+    id of ``record_arg`` (relative to the working folder), the round cap of the session
+    of ``run_arg`` (a worker review) and the vendor rule. With no ``run_arg`` it needs
+    no repository.
+
+    Raises:
+        ReviewBad: ``verdict``, ``operations_read``, ``same_vendor_type``,
+            ``operation_unread:<id>``, ``round_cap``, ``vendor``, ``fallback_receipt``
+            or ``same_vendor_flag``.
+        SnapshotRefusal: ``record_bad``, ``run``, ``no_ledger``, ``not_repo`` and the
+            other refusals of the ledger and event readers.
+    """
+    verdict = _load_json_object(Path(verdict_arg), "verdict", "verdict")
+    if not isinstance(verdict.get("schema_version"), str):
+        _review_bad("verdict", f"{verdict_arg} has no schema_version")
+    if verdict.get("verdict") != VERDICT_APPROVED:
+        _review_bad(
+            "verdict",
+            f"{verdict_arg} has the verdict {verdict.get('verdict')!r}, not "
+            f"{VERDICT_APPROVED!r}",
+        )
+    read, flag = _check_verdict_fields(verdict)
+    operation_ids: list[str] | None = None
+    if record_arg is not None:
+        record_path = Path(record_arg)
+        try:
+            raw = record_path.read_bytes()
+        except OSError as exc:
+            _refuse("record_bad", f"cannot read the record {record_path}: {exc}")
+        operation_ids = _record_operation_ids(raw, record_arg)
+    if run_arg is not None and kind == "worker":
+        run = _check_run(run_arg)
+        common = _common_dir(Path.cwd())
+        session = _result(common, run).session
+        if _worker_review_count(common, session) >= WORKER_ROUND_CAP:
+            _review_bad(
+                "round_cap",
+                f"the session {session} holds {WORKER_ROUND_CAP} worker reviews",
+            )
+    _check_review_rules(
+        read, flag, operation_ids, author_vendor, reviewer_vendor, receipt_arg
+    )
+    print(f"verdict_ok {kind}")
+    return EXIT_OK
+
+
+def _check_review_rules(
+    read: list[str] | None,
+    flag: bool | None,
+    operation_ids: list[str] | None,
+    author_vendor: str | None,
+    reviewer_vendor: str | None,
+    receipt_arg: str | None,
+) -> None:
+    """959-a, 959-d, R1-F2: the review rules that ``verdict-check`` and ``review`` share.
+
+    Every operation id of the reviewed record (``operation_ids``, None when no record
+    is reviewed) is in ``operations_read`` (``read``; None reads no operation). Equal
+    vendors need the fallback receipt and ``same_vendor: true`` (``flag``). With or
+    without vendors (R1-F2 probe J), ``same_vendor: true`` needs the receipt, and a
+    given receipt (``receipt_arg``) is checked.
+
+    Raises:
+        ReviewBad: ``operation_unread:<id>`` (the first id that was not read),
+            ``vendor`` (only one vendor is given), ``fallback_receipt`` or
+            ``same_vendor_flag``.
+    """
+    for ident in operation_ids or []:
+        if ident not in (read or []):
+            _review_bad(
+                f"operation_unread:{ident}", f"the verdict did not read {ident}"
+            )
+    if (author_vendor is None) != (reviewer_vendor is None):
+        _review_bad("vendor", "--author-vendor and --reviewer-vendor come as a pair")
+    if flag is True or receipt_arg is not None:  # R1-F2 probe J: needs no vendor
+        _check_receipt(receipt_arg)
+    if author_vendor is not None and author_vendor == reviewer_vendor:
+        _check_receipt(receipt_arg)
+        if flag is not True:
+            _review_bad(
+                "same_vendor_flag", "a same-vendor review sets same_vendor: true"
+            )
+
+
+def _worker_brief(run_arg: str, out_arg: str) -> int:
+    """959-a ``worker-brief``: the worker review prompt of the run (``B -> W``).
+
+    The prompt holds the line ``range: <B> -> <W>`` and each operation id of each
+    ``session-result.json`` that ``B..W`` changes.
+
+    Raises:
+        SnapshotRefusal: ``no_record`` (``B..W`` changes no record), ``record_bad``,
+            ``exists``, ``out_bad`` and the ledger and git refusals.
+    """
+    run = _check_run(run_arg)
+    top, common = _top_dir(Path.cwd()), _common_dir(Path.cwd())
+    result = _result(common, run)
+    rels = [
+        rel
+        for rel in _changed_paths(top, result.base, result.commit)
+        if RECORD_PATH_RE.fullmatch(rel)
+    ]
+    if not rels:
+        _refuse("no_record", f"B..W of run {run} changes no {RECORD_NAME}")
+    lines = [
+        f"# Worker review: run {run}",
+        "",
+        f"- Session: `{result.session}`",
+        f"- W (the result commit): `{result.commit}`",
+        f"- range: {result.base} -> {result.commit}",
+        f"- Round cap: {WORKER_ROUND_CAP} worker reviews per session",
+        "",
+        "Read the change of the range and every operation below. The verdict is an",
+        "`approved` review-verdict file whose `operations_read` lists each operation id",
+        "you read. A verdict with a missing id is refused as `operation_unread`.",
+        "",
+    ]
+    for rel in rels:
+        raw = _blob(top, result.commit, rel)
+        if raw is None:
+            _refuse("record_bad", f"{rel} is not a file in W {result.commit}")
+        ids = _record_operation_ids(raw, rel)
+        record = cast(dict[str, object], _record_object(raw))
+        lines += [
+            f"## Record `{rel}`",
+            "",
+            f"Authored digest: `{_authored_digest(record)}`",
+            "",
+            "Operations:",
+            "",
+            *[f"- `{ident}`" for ident in ids],
+            "",
+        ]
+    out = Path(out_arg).resolve()
+    _write_new(out, "\n".join(lines), "worker prompt")
+    print(f"worker_brief_ok {run} out={out.as_posix()}")
+    return EXIT_OK
+
+
+def _coverage(run_arg: str) -> int:
+    """959-c ``coverage``: each scope item path needs a live integration review.
+
+    Prints ``review_bad:unreviewed:<path>`` for each path (exit 2) when no recorded
+    approved integration review matches P and the C tree, else ``coverage_ok``.
+    """
+    scope = _scope_of(run_arg)
+    paths = [] if scope.has_live_integration() else scope.item_paths()
+    for rel in paths:
+        print(f"{REVIEW_REFUSAL_PREFIX}unreviewed:{rel}", flush=True)
+    if paths:
+        return EXIT_REVIEW_BAD
+    print("coverage_ok")
     return EXIT_OK
 
 
@@ -2559,6 +3480,11 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="the review-seen.v1 record of the input that the review read",
     )
+    review.add_argument(
+        "--receipt",
+        default=None,
+        help="the review-receipt/1 file of a same-vendor review (R1-F2)",
+    )
     seen = sub.add_parser(
         "seen", help="record the clone's working tree before a worker review"
     )
@@ -2582,6 +3508,27 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="the integration review dispatch folder (<OutputDir>/<DispatchId>); EA-40",
     )
+    worker = sub.add_parser(
+        "worker-brief", help="write the worker review prompt (B -> W, each operation)"
+    )
+    worker.add_argument("--run", required=True)
+    worker.add_argument("--out", required=True, help="the prompt file to write")
+    check = sub.add_parser("verdict-check", help="check one review verdict")
+    check.add_argument("--kind", required=True, choices=REVIEW_KINDS)
+    check.add_argument("--verdict", required=True, help="the verdict file")
+    check.add_argument("--record", default=None, help="the session-result.json to read")
+    check.add_argument("--run", default=None, help="the run whose session is capped")
+    check.add_argument("--author-vendor", default=None, choices=AUTHOR_VENDORS)
+    check.add_argument("--reviewer-vendor", default=None, choices=AUTHOR_VENDORS)
+    check.add_argument(
+        "--receipt",
+        default=None,
+        help="the review-receipt/1 file of a same-vendor review",
+    )
+    coverage = sub.add_parser(
+        "coverage", help="check that a review reads each path of the scope"
+    )
+    coverage.add_argument("--run", required=True)
     return parser
 
 
@@ -2617,14 +3564,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.clone, args.run, args.session, args.author_vendor, args.status
             )
         if args.command == "review":
-            return _review(args.run, args.kind, args.verdict, args.seen)
+            return _review(args.run, args.kind, args.verdict, args.seen, args.receipt)
         if args.command == "seen":
             return _seen(args.clone, args.out, args.dispatch_dir)
         if args.command == "scope":
             return _scope(args.run, args.gate_run)
         if args.command == "brief":
             return _brief(args.run, args.out, args.dispatch_dir)
+        if args.command == "worker-brief":
+            return _worker_brief(args.run, args.out)
+        if args.command == "verdict-check":
+            return _verdict_check(
+                args.kind,
+                args.verdict,
+                args.record,
+                args.run,
+                args.author_vendor,
+                args.reviewer_vendor,
+                args.receipt,
+            )
+        if args.command == "coverage":
+            return _coverage(args.run)
         return _drop(args.run)
+    except ReviewBad as bad:
+        print(f"{REVIEW_REFUSAL_PREFIX}{bad.reason}", flush=True)
+        print(bad.detail, file=sys.stderr, flush=True)
+        return EXIT_REVIEW_BAD
     except SnapshotRefusal as refusal:
         print(f"{REFUSAL_PREFIX}{refusal.reason}", flush=True)
         print(refusal.detail, file=sys.stderr, flush=True)

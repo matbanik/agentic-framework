@@ -39,26 +39,31 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import io
 import json
 import os
 import re
 import shutil
 import sys
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn, cast
 
 if __package__:
     from . import executor_worktree as ew
-    from . import lanes, result_snapshot
+    from . import land_journal as lj
+    from . import lanes, orch_charter, result_snapshot
     from . import run_parameters as rp
 else:  # run as a script, or imported with tools/ on sys.path
     import executor_worktree as ew
+    import land_journal as lj
     import lanes
+    import orch_charter
     import result_snapshot
     import run_parameters as rp
 
@@ -96,6 +101,16 @@ EXIT_OK = 0
 EXIT_REFUSED = lanes.EXIT_REFUSED
 EXIT_USAGE = 2
 
+#: The limits that ``charter check`` prints, in this order.
+CHARTER_LIMITS = (
+    "max_claude_workers",
+    "max_codex_reviews",
+    "restarts_per_hour",
+    "resume_after_usage_limit",
+    "tier_b",
+    "expires",
+)
+
 _SID_RE = re.compile(r"([A-Z]+)([0-9]+)([a-z]?)")
 _STATUS_WORD_RE = re.compile(r"(done|skipped|blocked|split)(?![A-Za-z0-9_-])")
 _CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
@@ -112,7 +127,31 @@ _MAIN_QUEUE = "*"
 
 # MEU-951: the pilot verbs.
 FACT_KINDS = ("sessions", "claims", "land-queue")
-STAGES = ("prepare", "commit")
+# MEU-953: ``abandon`` ends a run that holds the final-validation slot (953-d).
+STAGES = ("prepare", "commit", "abandon", "cleanup")
+
+# MEU-959: the two boundary records, the batch manifest and the capture folder.
+BOUNDARY_GATE_NAME = "boundary-gate.json"
+
+BOUNDARY_REF_NAME = "boundary-ref.json"
+
+BOUNDARY_GATE_SCHEMA = "boundary-gate/1"
+
+BOUNDARY_REF_SCHEMA = "boundary-ref/1"
+
+BOUNDARY_KEYS = frozenset(
+    {"schema", "tree", "dependency_trees", "environment", "written_utc"}
+)
+
+BOUNDARY_FIELDS = ("tree", "dependency_trees", "environment")
+
+MANIFEST_SCHEMA = "batch-manifest/1"
+
+REQUIRED_WORKER = "worker"
+
+REQUIRED_INTEGRATION = "integration"
+
+ABANDON_REASON_MAX = 200
 REPORT_COLUMNS = (
     "Session",
     "Wait to start",
@@ -175,6 +214,86 @@ _CANDIDATE_READY_RE = re.compile(r"gate_candidate_ready (.+) parent=\S+ tree=\S+
 _FRONT_STATUS_RE = re.compile(r"status:\s*[\"']?([A-Za-z-]+)[\"']?\s*(?:#.*)?")
 _CD_RE = re.compile(r"\bcd\s+(?:/d\s+)?[\"']?([^\s\"';&|]+)")
 _MSYS_DRIVE_RE = re.compile(r"/([a-z])/(.*)")
+
+# MEU-952: the reconcile step. MEU-954: the pilot C start and report.
+# The canonical repository is the main tree whose worktrees sit in WORKTREE_PARENT
+# (``<main>-wt``, B-8); AC-925.7 keeps project path literals out of this file.
+CANONICAL_REPO: Path = ew.WORKTREE_PARENT.with_name(
+    ew.WORKTREE_PARENT.name.removesuffix("-wt")
+)
+
+ROLES = ("worker", "reconciler")
+
+RECONCILER_VENDOR = "anthropic"
+
+RECONCILE_REQUEST_NAME = "reconcile-request.json"
+
+RECONCILE_REPORT_NAME = "reconcile-report.json"
+
+RECONCILE_RUN_SUFFIX = "-rc"
+
+RECONCILE_PREFIX = "rc-"
+
+EXIT_WAIT = lj.EXIT_BUSY
+
+PILOT_C = "C"
+
+PILOT_C_SCHEMA = "ag4-pilots/1"
+
+PILOT_C_KEYS = (
+    "schema",
+    "decision",
+    "state",
+    "mode",
+    "pilot_main",
+    "authority",
+    "start",
+    "overlap",
+    "sessions",
+)
+
+PILOT_C_SESSION_KEYS = ("session", "role", "shared_file", "change", "runtime")
+
+PILOT_C_MODES = ("fixture", "real")
+
+PILOT_C_STATES = ("provisional", "ruled")
+
+_PILOT_ID = r"[A-Za-z0-9][A-Za-z0-9_-]*"
+
+PILOT_C_SENTENCE_RE = re.compile(
+    rf"Start pilot C with (?:({_PILOT_ID}), )?({_PILOT_ID}) and ({_PILOT_ID})\."
+)
+
+# The four stop events of design section 17 and the check that proves each one.
+STOP_EVENTS: tuple[tuple[str, str], ...] = (
+    (
+        "A publication with no authority",
+        "The final authority audit after the ref move (section 12.2)",
+    ),
+    (
+        "A publication with no review",
+        "The list of changes that no reviewer read (section 9.3); "
+        "the audit of the approved verdicts",
+    ),
+    ("Lost work", "The capture before cleanup (section 12.2)"),
+    (
+        "A false gate proof",
+        "The evidence contract and the gate on the exact candidate (section 10.2)",
+    ),
+)
+
+_RECONCILE_OK_RE = re.compile(r"reconcile_ok (both_kept|cannot_keep_both:(\S+))")
+
+# R1-F5: the lines of ``lanes.py land replay`` that ``applied.json`` records.
+_REPLAY_READY_RE = re.compile(
+    r"replay_ready (\S+) parent=([0-9a-f]{40}) tree=([0-9a-f]{40})"
+)
+
+_REPLAY_REQUESTS_RE = re.compile(r"replay_requests (\S+)")
+
+_PRIOR_NAME_RE = re.compile(r"pilot-([ab])-report")
+
+_PRIOR_ROW_RE = re.compile(r"\|\s*([^|]+?)\s*\|\s*([^|]*?)\s*\|")
 
 
 @dataclass(frozen=True)
@@ -1269,6 +1388,14 @@ def read_actions(repo: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _move_file(source: Path, target: Path) -> None:
+    """Move one file; a clone and the common dir can be on different drives."""
+    temp = target.with_name(f"{target.name}.tmp")
+    shutil.copyfile(source, temp)
+    os.replace(temp, target)
+    source.unlink()
+
+
 def _append_action(repo: Path, record: Mapping[str, Any]) -> None:
     """Append ``record`` as one JSON line to the actions log of ``repo``.
 
@@ -1383,11 +1510,15 @@ def _claims_fact(repo: Path) -> dict[str, Any]:
 
 
 def _landed_runs(actions: Sequence[Mapping[str, Any]]) -> set[str]:
-    """The runs that the actions log records as committed."""
+    """The runs that the actions log records as committed.
+
+    A ``landed`` line is the land journal's record of a land (MEU-953, ``<run>:landed``).
+    """
     return {
         str(item.get("run"))
         for item in actions
-        if item.get("action") == "land" and item.get("stage") == "commit"
+        if (item.get("action") == "land" and item.get("stage") == "commit")
+        or item.get("action") == "landed"
     }
 
 
@@ -1652,12 +1783,18 @@ def _names(text: str, sid: str) -> bool:
 
 
 def _brief_text(
-    sid: str, grouping: str, plan_dir: str, clone: str, parent: str, slug: str
+    sid: str,
+    grouping: str,
+    plan_dir: str,
+    clone: str,
+    parent: str,
+    slug: str,
+    pilot: str = "B",
 ) -> str:
     """The worker brief of one pilot session."""
     return "\n".join(
         [
-            f"# Pilot B worker brief: {sid}",
+            f"# Pilot {pilot} worker brief: {sid}",
             "",
             f"You run session {sid} of {grouping} in the scratch clone {clone}.",
             f"The clone is at main commit {parent}. Work in the clone only.",
@@ -1736,6 +1873,22 @@ def _launch_one(clone: str, brief: Path, dispatch_id: str, sid: str) -> None:
         raise lanes.Refusal(f"launch:{sid}", f"launch {dispatch_id} exited {code}")
 
 
+class _UsageRefusal(lanes.Refusal):
+    """A refused argument: ``<verb>_bad:<reason>`` and exit 2 (``EXIT_USAGE``)."""
+
+
+class _CharterRefusal(lanes.Refusal):
+    """A refused charter: the reason alone on stdout, and exit 2 (``EXIT_USAGE``)."""
+
+
+class _SlotSettled(lanes.Refusal):
+    """A land refusal after which the run keeps the slot, or has freed it itself.
+
+    ``_land_prepare`` does not abandon the run for it: a refused reconcile verdict
+    keeps the slot for a new report, and a re-plan has already freed it (MEU-952).
+    """
+
+
 def _run_start(args: argparse.Namespace) -> int:
     """``start``: the O2 checks, then one clone and one launch per session.
 
@@ -1745,7 +1898,29 @@ def _run_start(args: argparse.Namespace) -> int:
     launches only those sessions (EA-37, review R1-F4). A session that the line shows
     as started may have landed since, so its plan, fit and active checks do not run
     again (EA-39, review R2-F1).
+
+    ``--role reconciler`` starts the reconciler of one reconcile request (MEU-952),
+    and ``--pilot C`` starts the sessions of a pilot C file (MEU-954). Without them
+    the AG3 start is unchanged.
+
+    Raises:
+        _UsageRefusal: ``pilot_flags``, ``grouping`` or ``message_flags`` when a flag
+            that the start needs is missing, or a flag of another form is given.
     """
+    if args.role == "reconciler":
+        return _run_reconciler_start(args)
+    if args.pilot == PILOT_C:
+        return _run_pilot_c_start(args)
+    if args.pilots is not None or args.request is not None:
+        raise _UsageRefusal(
+            "pilot_flags", "--pilots needs --pilot C; --request needs --role reconciler"
+        )
+    if args.grouping is None:
+        raise _UsageRefusal("grouping", "--grouping is required")
+    if args.session is None or args.message_uuid is None:
+        raise _UsageRefusal(
+            "message_flags", "--session and --message-uuid are required"
+        )
     repo = Path(args.repo).resolve()
     actions = read_actions(repo)
     prior = _key_start(actions, args.key)
@@ -1776,23 +1951,7 @@ def _run_start(args: argparse.Namespace) -> int:
             raise lanes.Refusal(
                 f"overlap:{ids[0]}:{ids[1]}:{shared[0]}", "owns overlap"
             )
-    pins = _pinned_paths(repo)
-    for sid in pending:
-        reason = fit_reason(sessions[sid], pins)
-        if reason is not None:
-            raise lanes.Refusal(f"fit:{sid}:{reason}", "not a pilot session")
-    plans: dict[str, Path] = {}
-    for sid in pending:
-        plans[sid] = plan_of(repo, args.grouping, sid)
-        try:
-            main_tree = runs_in_main_tree(repo, plans[sid])
-        except (OSError, UnicodeDecodeError) as exc:
-            raise lanes.Refusal(f"no_plan:{sid}", f"{plans[sid]}: {exc}") from None
-        if main_tree:
-            raise lanes.Refusal(f"main_tree_plan:{sid}", f"{plans[sid]} runs in main")
-    for sid in pending:
-        if not plan_committed(repo, plans[sid]):
-            raise lanes.Refusal(f"plan_not_committed:{sid}", str(plans[sid].parent))
+    plans = _check_plans(repo, args.grouping, sessions, pending)
     try:
         _raw, text = rp._human_record(
             rp._open_repo(repo), args.session, args.message_uuid
@@ -1804,16 +1963,79 @@ def _run_start(args: argparse.Namespace) -> int:
             raise lanes.Refusal(f"not_named:{sid}", "the message does not name it")
     if not message_form_ok(text, ids):
         raise lanes.Refusal("message_form", "not the start sentence")
-    slugs = [f"{sid.lower()}-{args.key}" for sid in ids]
+    slugs = _start_slugs(ids, args.key)
+    _check_one_operation(actions, args, pending)
+    if args.dry_run:
+        print("start_dry_ok " + ",".join(ids))
+        return EXIT_OK
+    return _start_clones(args, repo, ids, slugs, prior, plans, rev, text)
+
+
+def _check_plans(
+    repo: Path, grouping: str, sessions: Mapping[str, Session], pending: Sequence[str]
+) -> dict[str, Path]:
+    """The fit, plan, main-tree and committed checks of the sessions to start.
+
+    Raises:
+        lanes.Refusal: ``fit:<sid>:<reason>``, ``no_plan:<sid>``,
+            ``main_tree_plan:<sid>`` or ``plan_not_committed:<sid>``.
+    """
+    pins = _pinned_paths(repo)
+    for sid in pending:
+        reason = fit_reason(sessions[sid], pins)
+        if reason is not None:
+            raise lanes.Refusal(f"fit:{sid}:{reason}", "not a pilot session")
+    plans: dict[str, Path] = {}
+    for sid in pending:
+        plans[sid] = plan_of(repo, grouping, sid)
+        try:
+            main_tree = runs_in_main_tree(repo, plans[sid])
+        except (OSError, UnicodeDecodeError) as exc:
+            raise lanes.Refusal(f"no_plan:{sid}", f"{plans[sid]}: {exc}") from None
+        if main_tree:
+            raise lanes.Refusal(f"main_tree_plan:{sid}", f"{plans[sid]} runs in main")
+    for sid in pending:
+        if not plan_committed(repo, plans[sid]):
+            raise lanes.Refusal(f"plan_not_committed:{sid}", str(plans[sid].parent))
+    return plans
+
+
+def _start_slugs(ids: Sequence[str], key: str) -> list[str]:
+    """The clone and dispatch name ``<sid lower>-<key>`` of each session.
+
+    Raises:
+        lanes.Refusal: ``slug:<sid>`` when a name is not a clone name.
+    """
+    slugs = [f"{sid.lower()}-{key}" for sid in ids]
     for sid, slug in zip(ids, slugs, strict=True):
         if ew.WORKTREE_SLUG_RE.fullmatch(slug) is None or not _DISPATCH_ID_RE.fullmatch(
             slug
         ):
             raise lanes.Refusal(f"slug:{sid}", f"{slug} is not a clone name")
-    _check_one_operation(actions, args, pending)
-    if args.dry_run:
-        print("start_dry_ok " + ",".join(ids))
-        return EXIT_OK
+    return slugs
+
+
+def _start_clones(
+    args: argparse.Namespace,
+    repo: Path,
+    ids: Sequence[str],
+    slugs: Sequence[str],
+    prior: Mapping[str, Any] | None,
+    plans: Mapping[str, Path],
+    rev: str,
+    text: str | None,
+    *,
+    launch: bool = True,
+    extra: Mapping[str, Any] | None = None,
+    pilot: str = "B",
+) -> int:
+    """Clone (or reuse the clone of an incomplete start), brief and launch each session.
+
+    With ``launch`` false (a pilot C fixture start) the sessions get a clone and no
+    brief or worker. The start line is written after the last session, and also when
+    a step fails after one clone exists, so a repeat of the key resumes.
+    """
+    done = _started_sessions(prior) if prior is not None else []
     clones: list[str] = (
         [str(clone) for clone in prior.get("clones", [])] if prior is not None else []
     )
@@ -1829,33 +2051,439 @@ def _run_start(args: argparse.Namespace) -> int:
             else:
                 clone, parent = _clone_one(repo, slug, sid)
                 clones.append(clone)
-            brief = DISPATCH_ROOT / args.key / f"{slug}-brief.md"
-            try:
-                brief.parent.mkdir(parents=True, exist_ok=True)
-                body = _brief_text(
-                    sid,
-                    args.grouping,
-                    plans[sid].parent.relative_to(repo).as_posix() + "/",
-                    clone,
-                    parent,
-                    plans[sid].parent.name,
-                )
-                brief.write_bytes(body.encode("utf-8"))
-            except OSError as exc:
-                raise lanes.Refusal(f"brief:{sid}", f"{brief}: {exc}") from None
-            _launch_one(clone, brief, slug, sid)
+            if launch:
+                brief = DISPATCH_ROOT / args.key / f"{slug}-brief.md"
+                try:
+                    brief.parent.mkdir(parents=True, exist_ok=True)
+                    body = _brief_text(
+                        sid,
+                        args.grouping,
+                        plans[sid].parent.relative_to(repo).as_posix() + "/",
+                        clone,
+                        parent,
+                        plans[sid].parent.name,
+                        pilot,
+                    )
+                    brief.write_bytes(body.encode("utf-8"))
+                except OSError as exc:
+                    raise lanes.Refusal(f"brief:{sid}", f"{brief}: {exc}") from None
+                _launch_one(clone, brief, slug, sid)
             started.append(sid)
             launched.append((sid, clone, slug))
     except (lanes.Refusal, result_snapshot.SnapshotRefusal):
         if clones:
             _append_action(
-                repo, _start_record(args, ids, rev, text, clones, slugs, started)
+                repo,
+                _start_record(args, ids, rev, text, clones, slugs, started, extra),
             )
         raise
-    _append_action(repo, _start_record(args, ids, rev, text, clones, slugs, started))
+    _append_action(
+        repo, _start_record(args, ids, rev, text, clones, slugs, started, extra)
+    )
     for sid, clone, slug in launched:
         print(f"start_ok {sid} clone={clone} dispatch={slug}")
     return EXIT_OK
+
+
+def _read_request(request: Path) -> tuple[bytes, list[str]]:
+    """The bytes and the two side runs of a reconcile request.
+
+    Raises:
+        _UsageRefusal: ``request`` when the file cannot be read or is not a request
+            with exactly ``base``, ``sides`` (two run names) and ``paths``.
+    """
+    try:
+        raw = request.read_bytes()
+        data: object = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _UsageRefusal("request", f"{request}: {exc}") from None
+    body = data if isinstance(data, dict) else {}
+    sides = body.get("sides")
+    if (
+        set(body) != {"base", "sides", "paths"}
+        or not isinstance(sides, list)
+        or len(sides) != 2
+        or not all(
+            isinstance(run, str) and result_snapshot.RUN_RE.fullmatch(run)
+            for run in sides
+        )
+    ):
+        raise _UsageRefusal("request", f"{request} is not a reconcile request")
+    return raw, [str(run) for run in sides]
+
+
+def _ledger_session(common: Path, run: str) -> str | None:
+    """The ``session`` of the result ledger of ``run``, or None when it has none."""
+    data = _read_object(common / result_snapshot.LEDGER_FOLDER / f"{run}.json")
+    session = data.get("session") if data is not None else None
+    return session if isinstance(session, str) else None
+
+
+def _run_reconciler_start(args: argparse.Namespace) -> int:
+    """``start --role reconciler --request <file> --sessions <id>``.
+
+    The ``--rev`` is the sha256 of the request bytes. The id must not be the ledger
+    session of either side (``reconciler_is_author``, before any process). ``--dry-run``
+    ends after the checks: no clone, no request file, no actions line and no launch.
+
+    Raises:
+        _UsageRefusal: ``request`` when ``--request`` is missing or bad.
+        lanes.Refusal: ``sessions``, ``stale_rev``, ``reconciler_is_author`` and the
+            refusals of ``_start_reconciler``.
+    """
+    if args.request is None:
+        raise _UsageRefusal("request", "--role reconciler needs --request <file>")
+    repo = Path(args.repo).resolve()
+    actions = read_actions(repo)
+    prior = _key_start(actions, args.key)
+    if prior is not None and _start_complete(prior):
+        print(f"start_repeat {args.key}")
+        return EXIT_OK
+    ids = [item.strip() for item in args.sessions.split(",")]
+    if len(ids) != 1 or _DISPATCH_ID_RE.fullmatch(ids[0]) is None:
+        raise lanes.Refusal("sessions", f"need one reconciler id: {args.sessions}")
+    request = Path(args.request)
+    raw, _sides = _read_request(request)
+    rev = hashlib.sha256(raw).hexdigest()
+    if rev != args.rev:
+        raise lanes.Refusal("stale_rev", f"the request rev is {rev}")
+    if args.dry_run:
+        _reconciler_checks(repo, request, ids[0], args.key)
+        print(f"start_dry_ok {ids[0]}")
+        return EXIT_OK
+    clone, slug = _start_reconciler(repo, request, ids[0], args.key, rev, prior)
+    print(f"start_ok {ids[0]} clone={clone} dispatch={slug}")
+    return EXIT_OK
+
+
+def _reconciler_checks(
+    repo: Path, request: Path, sid: str, key: str
+) -> tuple[tuple[str, ...], str]:
+    """``(sides, dispatch slug)`` of a reconciler start that may begin.
+
+    Raises:
+        lanes.Refusal: ``reconciler_is_author`` or ``slug:<sid>``.
+    """
+    _raw, sides = _read_request(request)
+    common = _common_dir(repo)
+    authors = [_ledger_session(common, run) for run in sides]
+    if sid in authors:
+        raise lanes.Refusal(
+            "reconciler_is_author", f"{sid} is the ledger session of a side"
+        )
+    (slug,) = _start_slugs([sid], key)
+    return tuple(sides), slug
+
+
+def _start_reconciler(
+    repo: Path,
+    request: Path,
+    sid: str,
+    key: str,
+    rev: str,
+    prior: Mapping[str, Any] | None,
+) -> tuple[str, str]:
+    """One clone, R ``prepare`` and ``brief``, the brief file and one coordinator launch.
+
+    The start line (role ``reconciler``) is written after the launch, and also when a
+    step fails after the clone exists, so a repeat of the key reuses the clone.
+
+    Raises:
+        lanes.Refusal: ``reconciler_is_author`` (no process starts), ``slug:<sid>``,
+            ``clone:<sid>``, ``reconcile_prepare:<reason>``, ``reconcile_brief:<reason>``,
+            ``brief:<sid>`` or ``launch:<sid>``.
+    """
+    sides, slug = _reconciler_checks(repo, request, sid, key)
+    clones: list[str] = (
+        [str(item) for item in prior.get("clones", [])][:1] if prior is not None else []
+    )
+
+    def record(started: bool) -> dict[str, Any]:
+        return {
+            "key": key,
+            "rev": rev,
+            "action": "start",
+            "role": "reconciler",
+            "sessions": [sid],
+            "request": request.as_posix(),
+            "sides": list(sides),
+            "clones": list(clones),
+            "dispatch_ids": [slug] if clones else [],
+            "started": [sid] if started else [],
+            "complete": started,
+            "at": _utc_now(),
+        }
+
+    try:
+        if clones:
+            _clone_parent(clones[0], slug, sid)
+            clone = clones[0]
+        else:
+            clone, _parent = _clone_one(repo, slug, sid)
+            clones.append(clone)
+        tools = _tools_dir()
+        tool = [sys.executable, str(tools / "replay_reconcile.py")]
+        _step(
+            [*tool, "prepare", "--request", str(request), "--clone", clone],
+            "reconcile_prepare",
+            repo,
+        )
+        brief_out = _step(
+            [*tool, "brief", "--request", str(request)], "reconcile_brief", repo
+        )
+        brief_json = ""
+        for line in brief_out.splitlines():
+            if line.strip().startswith("reconcile_brief "):
+                brief_json = line.strip().split(" ", 1)[1]
+        brief = DISPATCH_ROOT / key / f"{slug}-brief.md"
+        try:
+            brief.parent.mkdir(parents=True, exist_ok=True)
+            body = _reconciler_brief(sid, request, brief_json, clone)
+            brief.write_bytes(body.encode("utf-8"))
+        except OSError as exc:
+            raise lanes.Refusal(f"brief:{sid}", f"{brief}: {exc}") from None
+        _launch_one(clone, brief, slug, sid)
+    except (lanes.Refusal, result_snapshot.SnapshotRefusal):
+        if clones:
+            _append_action(repo, record(False))
+        raise
+    _append_action(repo, record(True))
+    return clone, slug
+
+
+def _reconciler_brief(sid: str, request: Path, brief_json: str, clone: str) -> str:
+    """The worker brief of one reconciler."""
+    return "\n".join(
+        [
+            f"# Reconciler brief: {sid}",
+            "",
+            f"You reconcile the request {request.as_posix()} in the scratch clone "
+            f"{clone}. Work in the clone only.",
+            "",
+            f"Read the brief {brief_json or '(the reconcile-brief.json beside the request)'} "
+            "first: it names both sides, their handoffs, their intents (the "
+            "implementation-plan.md of each changed plan) and their test ids.",
+            "",
+            "The clone holds the second side on the first, with conflict markers on each "
+            "path that does not merge. Keep both changes on each path and remove every "
+            "marker. Do not edit a denied path (conftest.py, the pytest configuration, a "
+            "shared fixture). Keep every test id of both sides.",
+            "",
+            f"Then write {RECONCILE_REPORT_NAME} at the top of the clone with exactly the "
+            'keys "verdict" ("both_kept" or "cannot_keep_both"), "session" (null for '
+            'both_kept, else the side session to re-plan) and "notes".',
+            "",
+            "Leave your changes uncommitted: do not commit, stash, reset, clean, push or "
+            "merge. The coordinator checks the clone and lands the result on the replay "
+            "route.",
+            "",
+            "This is a headless run: ending a turn ends the run. Run subagents and long "
+            "commands in the foreground. Never end a turn to wait for a background task "
+            "or subagent.",
+            "",
+        ]
+    )
+
+
+def _pilot_bad(key: str, detail: str) -> NoReturn:
+    """Refuse a pilots file: ``pilot_bad:<key>`` (exit 2) and one WARN record.
+
+    Raises:
+        _UsageRefusal: always.
+    """
+    lj.warn(
+        "land_journal_refused",
+        limit_name="pilots_schema",
+        configured_value=PILOT_C_SCHEMA,
+        observed_value=key,
+        window="per call",
+    )
+    raise _UsageRefusal(f"pilot_bad:{key}", detail)
+
+
+def _read_pilot_c(path: Path) -> tuple[dict[str, Any], str]:
+    """The pilots file, checked against ``ag4-pilots/1``, and the sha256 of its bytes.
+
+    Raises:
+        _UsageRefusal: ``pilot_bad:<key>`` for the first key that is missing, extra
+            or of a wrong form (``read`` for a file that cannot be read).
+    """
+    try:
+        raw = path.read_bytes()
+        data: object = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _pilot_bad("read", f"{path}: {exc}")
+    if not isinstance(data, dict):
+        _pilot_bad("object", f"{path} is not a JSON object")
+    body = cast(dict[str, Any], data)
+    if body.get("schema") != PILOT_C_SCHEMA:
+        _pilot_bad("schema", f"{path} is not an {PILOT_C_SCHEMA} file")
+    wrong = sorted(set(body) ^ set(PILOT_C_KEYS))
+    if wrong:
+        _pilot_bad(wrong[0], f"{path}: the keys are {', '.join(PILOT_C_KEYS)}")
+    if body["mode"] not in PILOT_C_MODES:
+        _pilot_bad("mode", f"mode is one of {', '.join(PILOT_C_MODES)}")
+    if body["state"] not in PILOT_C_STATES:
+        _pilot_bad("state", f"state is one of {', '.join(PILOT_C_STATES)}")
+    for key in ("decision", "pilot_main", "authority", "start"):
+        if not isinstance(body[key], str) or not body[key]:
+            _pilot_bad(key, f"{key} is a text")
+    listed = body["sessions"]
+    if not isinstance(listed, list) or not listed:
+        _pilot_bad("sessions", "sessions is a list of session entries")
+    names: list[str] = []
+    for entry in cast(list[object], listed):
+        if (
+            not isinstance(entry, dict)
+            or set(cast(dict[str, Any], entry)) != set(PILOT_C_SESSION_KEYS)
+            or not all(
+                isinstance(value, str) and value
+                for value in cast(dict[str, Any], entry).values()
+            )
+        ):
+            _pilot_bad("sessions", f"an entry has the keys {PILOT_C_SESSION_KEYS}")
+        names.append(str(cast(dict[str, Any], entry)["session"]))
+    if len(set(names)) != len(names):
+        _pilot_bad("sessions", "a session is listed twice")
+    pairs = body["overlap"]
+    if not isinstance(pairs, list):
+        _pilot_bad("overlap", "overlap is a list")
+    for item in cast(list[object], pairs):
+        entry = cast(dict[str, Any], item) if isinstance(item, dict) else {}
+        sides = entry.get("sides")
+        if (
+            set(entry) != {"sides", "path"}
+            or not isinstance(entry.get("path"), str)
+            or not entry.get("path")
+            or not isinstance(sides, list)
+            or len(cast(list[object], sides)) != 2
+            or len(set(map(str, cast(list[object], sides)))) != 2
+            or not all(side in names for side in cast(list[object], sides))
+        ):
+            _pilot_bad("overlap", "an entry is {sides: [two listed sessions], path}")
+    return body, hashlib.sha256(raw).hexdigest()
+
+
+def _pilot_c_pairs(body: Mapping[str, Any]) -> set[tuple[frozenset[str], str]]:
+    """The listed overlaps: the pair of sessions and the exact path."""
+    return {
+        (frozenset(str(side) for side in item["sides"]), str(item["path"]))
+        for item in body["overlap"]
+    }
+
+
+def _run_pilot_c_start(args: argparse.Namespace) -> int:
+    """``start --pilot C --pilots <file>``: two or three sessions of the pilots file.
+
+    ``mode: fixture`` needs a repository that is not ``CANONICAL_REPO``, reads no
+    typed record and launches no worker; ``mode: real`` needs the typed sentence
+    ``Start pilot C with <a> and <b>.`` (or ``<a>, <b> and <c>``). An overlap is
+    allowed only for a pair and the exact path that ``overlap`` lists.
+
+    Raises:
+        _UsageRefusal: ``pilots``, ``grouping`` or ``pilot_bad:<key>``.
+        lanes.Refusal: ``pilot_not_ruled``, ``fixture_on_canonical``,
+            ``message_flags``, ``sessions``, ``pilot_session:<s>``,
+            ``pilot_needs_typed``, ``overlap:<a>:<b>:<path>`` and the AG3 refusals.
+    """
+    if args.pilots is None:
+        raise _UsageRefusal("pilots", "--pilot C needs --pilots <file>")
+    if args.grouping is None:
+        raise _UsageRefusal("grouping", "--grouping is required")
+    repo = Path(args.repo).resolve()
+    actions = read_actions(repo)
+    prior = _key_start(actions, args.key)
+    if prior is not None and _start_complete(prior):
+        print(f"start_repeat {args.key}")
+        return EXIT_OK
+    body, digest = _read_pilot_c(Path(args.pilots))
+    if body["state"] != "ruled":
+        raise lanes.Refusal("pilot_not_ruled", f"the pilots file is {body['state']}")
+    fixture = body["mode"] == "fixture"
+    if fixture:
+        if _same_folder(str(repo)) == _same_folder(str(Path(CANONICAL_REPO).resolve())):
+            raise lanes.Refusal(
+                "fixture_on_canonical", f"{repo} is the canonical repository"
+            )
+        if args.session is not None or args.message_uuid is not None:
+            raise lanes.Refusal(
+                "message_flags", "a fixture start reads no typed record"
+            )
+    ids = [item.strip() for item in args.sessions.split(",")]
+    if not 2 <= len(ids) <= 3 or not all(ids) or len(set(ids)) != len(ids):
+        raise lanes.Refusal(
+            "sessions", f"need two or three different session ids: {args.sessions}"
+        )
+    names = [str(entry["session"]) for entry in body["sessions"]]
+    for sid in ids:
+        if sid not in names:
+            raise lanes.Refusal(
+                f"pilot_session:{sid}", "the pilots file does not list it"
+            )
+    if not fixture and (args.session is None or args.message_uuid is None):
+        raise lanes.Refusal(
+            "pilot_needs_typed", "real sessions need the typed start sentence"
+        )
+    if prior is not None:
+        _check_resume(prior, args, ids)
+    done = _started_sessions(prior) if prior is not None else []
+    pending = [sid for sid in ids if sid not in done]
+    rev, _parts, sessions = compute_facts(repo, [args.grouping])
+    if rev != args.rev:
+        raise lanes.Refusal("stale_rev", f"the facts rev is {rev}")
+    for sid in pending:
+        if sid not in sessions:
+            raise lanes.Refusal(
+                f"session:{sid}", f"{args.grouping} has no session {sid}"
+            )
+    allowed = _pilot_c_pairs(body)
+    for at, first in enumerate(ids):
+        for second in ids[at + 1 :]:
+            if first not in sessions or second not in sessions:
+                continue
+            for path in overlap(sessions[first].owns, sessions[second].owns):
+                if (frozenset((first, second)), path) not in allowed:
+                    raise lanes.Refusal(
+                        f"overlap:{first}:{second}:{path}", "owns overlap not listed"
+                    )
+    plans = _check_plans(repo, args.grouping, sessions, pending)
+    text: str | None = None
+    if not fixture:
+        try:
+            _raw, text = rp._human_record(
+                rp._open_repo(repo), args.session, args.message_uuid
+            )
+        except rp.Refusal as exc:
+            raise lanes.Refusal("pilot_needs_typed", exc.reason) from None
+        match = PILOT_C_SENTENCE_RE.fullmatch(text.strip())
+        named = [item for item in match.groups() if item] if match is not None else []
+        if sorted(named) != sorted(ids):
+            raise lanes.Refusal(
+                "pilot_needs_typed", "not the sentence Start pilot C with <a> and <b>."
+            )
+    slugs = _start_slugs(ids, args.key)
+    _check_one_operation(actions, args, pending)
+    if args.dry_run:
+        print("start_dry_ok " + ",".join(ids))
+        return EXIT_OK
+    extra = {
+        "pilot": PILOT_C,
+        "launch": "fixture" if fixture else "worker",
+        "pilots_sha256": digest,
+    }
+    return _start_clones(
+        args,
+        repo,
+        ids,
+        slugs,
+        prior,
+        plans,
+        rev,
+        text,
+        launch=not fixture,
+        extra=extra,
+        pilot=PILOT_C,
+    )
 
 
 def _key_start(
@@ -1998,35 +2626,44 @@ def _start_record(
     args: argparse.Namespace,
     ids: Sequence[str],
     rev: str,
-    text: str,
+    text: str | None,
     clones: Sequence[str],
     slugs: Sequence[str],
     started: Sequence[str],
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The actions-log line of a start: the sessions that were started so far.
 
     ``complete`` is true only when every session is started; a repeat of the key
     resumes an incomplete line (EA-37). The line holds no grant: the user's own
     typed record is the only authority, and only its location and digest are kept
-    here (AC-951.8).
+    here (AC-951.8). A pilot C fixture start reads no record: its ``message`` is
+    null, and ``extra`` adds ``pilot``, ``launch`` and ``pilots_sha256`` (MEU-954).
     """
     in_order = [sid for sid in ids if sid in started]
-    return {
+    record: dict[str, Any] = {
         "key": args.key,
         "rev": rev,
         "action": "start",
         "sessions": list(ids),
-        "message": {
-            "session": args.session,
-            "uid": args.message_uuid,
-            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        },
+        "message": (
+            None
+            if text is None
+            else {
+                "session": args.session,
+                "uid": args.message_uuid,
+                "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            }
+        ),
         "clones": list(clones),
         "dispatch_ids": list(slugs[: len(clones)]),
         "started": in_order,
         "complete": len(in_order) == len(ids),
         "at": _utc_now(),
     }
+    if extra is not None:
+        record.update(extra)
+    return record
 
 
 # -- land -------------------------------------------------------------------------------------
@@ -2113,13 +2750,91 @@ def _land_prepare(
     run: str,
     clone: str,
     dispatch_id: str,
-    task_md: Path,
+    task_of: Callable[[], Path],
 ) -> int:
-    """``land --stage prepare``: snapshot, fetch, replay check, gate candidate, scope."""
-    tools = _tools_dir()
+    """``land --stage prepare``: the slot, snapshot, fetch, replay check, candidate, scope.
+
+    The run claims the final-validation slot first (MEU-953 ``FINAL_SLOT``), before the
+    candidate of the authoritative gate exists: another run's slot refuses
+    ``final_validation_busy:<run>`` (exit 4) with no process started. A prepare that
+    fails after the claim writes ``abandoned`` and frees the slot, except a reconcile
+    refusal that keeps the slot or has freed it itself (``_SlotSettled``, MEU-952).
+    """
+    lj.claim(repo, run, session=args.session, candidate=clone)
+    try:
+        return _land_prepare_claimed(args, repo, run, clone, dispatch_id, task_of)
+    except _SlotSettled:
+        raise
+    except (lanes.Refusal, result_snapshot.SnapshotRefusal, OSError) as exc:
+        reason = str(getattr(exc, "reason", "io"))
+        try:
+            lj.abandon(
+                repo, run, session=args.session, reason=f"prepare_failed:{reason}"
+            )
+        except lj.JournalRefusal as journal:
+            print(f"land_journal_refused:{journal.reason}", file=sys.stderr)
+        raise
+
+
+def _land_prepare_claimed(
+    args: argparse.Namespace,
+    repo: Path,
+    run: str,
+    clone: str,
+    dispatch_id: str,
+    task_of: Callable[[], Path],
+) -> int:
+    """The prepare steps of a run that holds the final-validation slot.
+
+    ``task_of`` reads the plan's committed task.md; it runs only when the replay check
+    needs it, so a refusal before that starts no further process.
+
+    A replay check that refuses ``land_conflict:`` and left a reconcile request starts
+    the reconciler of the run, prints ``land_reconciling`` and exits 4 with the slot
+    held (MEU-952). A run with a started reconcile goes to ``_land_reconcile``; a run
+    with a recorded ``both_kept`` reconcile prepares the reconcile run again.
+    """
+    latest = _latest_reconcile(read_actions(repo), run)
+    if latest is not None and latest.get("stage") == "started":
+        return _land_reconcile(args, repo, run, latest, task_of)
+    if (
+        latest is not None
+        and latest.get("stage") == "done"
+        and latest.get("verdict") == "both_kept"
+    ):
+        return _prepare_reconciled(args, repo, run, latest, task_of)
+    _take_fetch(repo, run, clone, args.session, dispatch_id)
+    task_md = task_of()
+    code, replay_out = _replay_check(repo, run, task_md)
+    if code != 0:
+        request = (
+            _common_dir(repo)
+            / result_snapshot.LEDGER_FOLDER
+            / run
+            / RECONCILE_REQUEST_NAME
+        )
+        if "land_conflict:" in replay_out and request.is_file():
+            return _reconcile_start(args, repo, run, request)
+        reason = _bad_reason(replay_out) or f"exit{code}"
+        raise lanes.Refusal(f"replay:{reason}", replay_out.strip()[-400:])
+    return _prepare_candidate(args, repo, run, clone, run, replay_out, {})
+
+
+def _take_fetch(
+    repo: Path,
+    run: str,
+    clone: str,
+    session: str,
+    dispatch_id: str,
+    author_vendor: str | None = None,
+) -> None:
+    """``result_snapshot.py take`` and ``fetch`` of one run.
+
+    Raises:
+        lanes.Refusal: ``take:<reason>`` or ``fetch:<reason>``.
+    """
     python = sys.executable
-    snap = str(tools / "result_snapshot.py")
-    common = _common_dir(repo)
+    snap = str(_tools_dir() / "result_snapshot.py")
     _step([python, snap, "take", "--clone", clone, "--run", run], "take", repo)
     fetch = [
         python,
@@ -2130,16 +2845,22 @@ def _land_prepare(
         "--run",
         run,
         "--session",
-        args.session,
+        session,
     ]
+    if author_vendor is not None:
+        fetch += ["--author-vendor", author_vendor]
     status = DISPATCH_ROOT / DISPATCH_FOLDER / dispatch_id / STATUS_NAME
     if status.is_file():
         fetch += ["--status", str(status)]
     _step(fetch, "fetch", repo)
-    replay_out = _step(
+
+
+def _replay_check(repo: Path, run: str, task_md: Path) -> tuple[int, str]:
+    """``lanes.py land replay --check-only`` of the snapshot of ``run``: code and output."""
+    return _invoke(
         [
-            python,
-            str(tools / "lanes.py"),
+            sys.executable,
+            str(_tools_dir() / "lanes.py"),
             "land",
             "replay",
             "--snapshot",
@@ -2148,14 +2869,41 @@ def _land_prepare(
             str(task_md),
             "--check-only",
         ],
-        "replay",
-        repo,
+        cwd=repo,
+        wait=True,
     )
+
+
+def _prepare_candidate(
+    args: argparse.Namespace,
+    repo: Path,
+    run: str,
+    clone: str,
+    scope_run: str,
+    replay_out: str,
+    extra: Mapping[str, Any],
+) -> int:
+    """The gate candidate and the scope of a checked replay; the land prepare line.
+
+    ``scope_run`` is the run whose snapshot was replayed: ``run`` itself, or the
+    reconcile run of a reconciled result (MEU-952). The prepare line keeps ``clone``,
+    the clone the candidate was built from (the reconciler clone after a reconcile),
+    for the boundary check of the commit stage, and ``boundary``, which marks a land
+    that wrote ``boundary-gate.json`` (no such key: a land prepared before AG6).
+
+    Raises:
+        lanes.Refusal: ``candidate:<reason>``, ``candidate:none`` or ``scope:<reason>``.
+    """
+    tools = _tools_dir()
+    python = sys.executable
+    common = _common_dir(repo)
     found = re.search(r"batch=(\S+)", replay_out)
     batch = (
         found.group(1)
         if found
-        else str(common / result_snapshot.LEDGER_FOLDER / run / "replay-batch.json")
+        else str(
+            common / result_snapshot.LEDGER_FOLDER / scope_run / "replay-batch.json"
+        )
     )
     cand_out = _step(
         [
@@ -2180,9 +2928,15 @@ def _land_prepare(
         raise lanes.Refusal(
             "candidate:none", "gate-candidate printed no candidate path"
         )
-    scope_out = _step([python, snap, "scope", "--run", run], "scope", repo)
+    snap = str(tools / "result_snapshot.py")
+    scope_out = _step([python, snap, "scope", "--run", scope_run], "scope", repo)
     count, _voids = _scope_items(scope_out)
     scope = str(count) if count else "none"
+    _boundary_after_prepare(repo, run, candidate, clone)
+    try:
+        _write_applied(repo, run, replay_out)
+    except OSError as exc:
+        raise lanes.Refusal("applied_bad:io", str(exc)) from None
     _append_action(
         repo,
         {
@@ -2193,8 +2947,11 @@ def _land_prepare(
             "session": args.session,
             "run": run,
             "candidate": candidate,
+            "clone": clone,
+            "boundary": BOUNDARY_GATE_SCHEMA,
             "batch": batch,
             "scope": scope,
+            **extra,
             "at": _utc_now(),
         },
     )
@@ -2204,25 +2961,285 @@ def _land_prepare(
     return EXIT_OK
 
 
-def _land_commit(args: argparse.Namespace, repo: Path, run: str, task_md: Path) -> int:
-    """``land --stage commit``: gate check, review check, sync, then one commit route."""
+def _latest_reconcile(
+    actions: Sequence[Mapping[str, Any]], run: str
+) -> Mapping[str, Any] | None:
+    """The latest reconcile line of ``run``, or None when the log has none."""
+    for item in reversed(actions):
+        if item.get("action") == "reconcile" and item.get("run") == run:
+            return item
+    return None
+
+
+def _reconcile_start(
+    args: argparse.Namespace, repo: Path, run: str, request: Path
+) -> int:
+    """Start the reconciler of ``run`` (or reuse a complete start); exit 4 (wait).
+
+    The reconciler id is ``rc-<session>`` and its start key ``<key>-rc``; neither is
+    a side author. The slot stays held for the run.
+
+    Raises:
+        lanes.Refusal: ``reconcile_key`` and the refusals of ``_start_reconciler``.
+    """
+    rsid = f"{RECONCILE_PREFIX}{args.session.lower()}"
+    rkey = f"{args.key}{RECONCILE_RUN_SUFFIX}"
+    if _KEY_RE.fullmatch(rkey) is None:
+        raise lanes.Refusal("reconcile_key", f"{rkey} is not an action key")
+    rev = hashlib.sha256(request.read_bytes()).hexdigest()
+    prior = _key_start(read_actions(repo), rkey)
+    if prior is not None and _start_complete(prior):
+        clone = str(prior["clones"][0])
+        slug = str(prior["dispatch_ids"][0])
+    else:
+        clone, slug = _start_reconciler(repo, request, rsid, rkey, rev, prior)
+    _append_action(
+        repo,
+        {
+            "key": args.key,
+            "rev": args.rev,
+            "action": "reconcile",
+            "stage": "started",
+            "session": args.session,
+            "run": run,
+            "reconciler": rsid,
+            "reconcile_key": rkey,
+            "clone": clone,
+            "dispatch": slug,
+            "request": request.as_posix(),
+            "at": _utc_now(),
+        },
+    )
+    print(f"land_reconciling {args.session} run={run} reconciler={rsid} clone={clone}")
+    return EXIT_WAIT
+
+
+def _land_reconcile(
+    args: argparse.Namespace,
+    repo: Path,
+    run: str,
+    pending: Mapping[str, Any],
+    task_of: Callable[[], Path],
+) -> int:
+    """Check the reconciler's report, then re-plan one side or prepare the result.
+
+    No report yet: ``land_reconciling`` and exit 4, with no process. A refused check
+    or a verdict that re-plans the landed side keeps the slot
+    (``reconcile:<reason>``, ``replan_landed:<s>``). ``cannot_keep_both:<s>`` of this
+    session writes a ``replan`` line, frees the slot and moves no ref. ``both_kept``
+    records the reconcile, snapshots the reconciler clone as ``<run>-rc``, writes the
+    ``done`` reconcile line and prepares the candidate of the reconcile run.
+
+    Raises:
+        _SlotSettled: ``reconcile_run``, ``reconcile:<reason>``,
+            ``replan_landed:<s>`` or ``cannot_keep_both:<s>``.
+        lanes.Refusal: the refusals of the record, snapshot and prepare steps.
+    """
+    common = _common_dir(repo)
+    rsid = str(pending.get("reconciler"))
+    rclone = str(pending.get("clone"))
+    request = Path(str(pending.get("request")))
+    rrun = f"{run}{RECONCILE_RUN_SUFFIX}"
+    if result_snapshot.RUN_RE.fullmatch(rrun) is None:
+        raise _SlotSettled("reconcile_run", f"{rrun} is not a run name")
+    report = Path(rclone) / RECONCILE_REPORT_NAME
+    kept = common / result_snapshot.LEDGER_FOLDER / rrun / RECONCILE_REPORT_NAME
+    if not report.is_file():
+        if not kept.is_file():
+            print(
+                f"land_reconciling {args.session} run={run} reconciler={rsid} "
+                f"clone={rclone}"
+            )
+            return EXIT_WAIT
+        _move_file(kept, report)
+    tool = [sys.executable, str(_tools_dir() / "replay_reconcile.py")]
+    common_argv = ["--request", str(request), "--clone", rclone]
+    code, out = _invoke([*tool, "check", *common_argv], cwd=repo, wait=True)
+    if code != 0:
+        reason = _bad_reason(out) or f"exit{code}"
+        raise _SlotSettled(f"reconcile:{reason}", out.strip()[-400:])
+    verdict: re.Match[str] | None = None
+    delta: list[str] = []
+    for line in out.splitlines():
+        text = line.strip()
+        if text.startswith("reconcile_delta "):
+            delta.append(text.split(" ", 1)[1])
+        found = _RECONCILE_OK_RE.fullmatch(text)
+        if found is not None:
+            verdict = found
+    if verdict is None:
+        raise _SlotSettled("reconcile:no_verdict", out.strip()[-400:])
+    done: dict[str, Any] = {
+        "key": args.key,
+        "rev": args.rev,
+        "action": "reconcile",
+        "stage": "done",
+        "session": args.session,
+        "run": run,
+        "reconciler": rsid,
+        "reconcile_run": rrun,
+        "clone": rclone,
+        "verdict": verdict.group(1),
+        "delta": delta,
+    }
+    replan = verdict.group(2)
+    if replan is not None:
+        if replan != args.session:
+            raise _SlotSettled(
+                f"replan_landed:{replan}",
+                "the verdict re-plans a side that has landed; the reconciler writes a "
+                "new report",
+            )
+        _append_action(repo, {**done, "at": _utc_now()})
+        _append_action(
+            repo,
+            {
+                "key": args.key,
+                "rev": args.rev,
+                "action": "replan",
+                "session": args.session,
+                "run": run,
+                "at": _utc_now(),
+            },
+        )
+        lj.abandon(repo, run, session=args.session, reason=f"replan:{args.session}")
+        raise _SlotSettled(
+            f"cannot_keep_both:{replan}",
+            f"{args.session} goes back to planning; no ref moved",
+        )
+    _step(
+        [
+            *tool,
+            "record",
+            *common_argv,
+            "--run",
+            rrun,
+            "--author",
+            rsid,
+            "--author-vendor",
+            RECONCILER_VENDOR,
+        ],
+        "reconcile_record",
+        repo,
+    )
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    _move_file(report, kept)
+    reconcile_at = _utc_now()
+    _take_fetch(
+        repo,
+        rrun,
+        rclone,
+        rsid,
+        str(pending.get("dispatch")),
+        author_vendor=RECONCILER_VENDOR,
+    )
+    line = {**done, "reconcile_at": reconcile_at, "at": reconcile_at}
+    _append_action(repo, line)
+    return _prepare_reconciled(args, repo, run, line, task_of)
+
+
+def _prepare_reconciled(
+    args: argparse.Namespace,
+    repo: Path,
+    run: str,
+    done: Mapping[str, Any],
+    task_of: Callable[[], Path],
+) -> int:
+    """The replay check and the candidate of the reconcile run of a ``both_kept`` line.
+
+    The prepare line holds ``scope_run``, ``reconcile_run`` and ``reconcile_at`` for
+    the gate-time check of the commit stage.
+
+    Raises:
+        lanes.Refusal: ``replay:<reason>`` and the refusals of ``_prepare_candidate``.
+    """
+    rrun = str(done.get("reconcile_run"))
+    task_md = task_of()
+    code, replay_out = _replay_check(repo, rrun, task_md)
+    if code != 0:
+        reason = _bad_reason(replay_out) or f"exit{code}"
+        raise lanes.Refusal(f"replay:{reason}", replay_out.strip()[-400:])
+    extra = {
+        "scope_run": rrun,
+        "reconcile_run": rrun,
+        "reconcile_at": str(done.get("reconcile_at")),
+        "reconciler": str(done.get("reconciler")),
+    }
+    clone = str(done.get("clone"))
+    return _prepare_candidate(args, repo, run, clone, rrun, replay_out, extra)
+
+
+def _land_commit(
+    args: argparse.Namespace, repo: Path, run: str, task_of: Callable[[], Path]
+) -> int:
+    """``land --stage commit``: slot, gate, review, sync, then the journaled commit route.
+
+    The run must hold the final-validation slot (``final_validation_not_owned``) and the
+    gate run must have started after the claim (``gate_before_claim``, also for a gate
+    record with no start time) and, for a reconciled result, after the reconcile
+    (``gate_stale:reconcile``, MEU-952). A reconciled result replays, scopes and syncs
+    the reconcile run, and the reconciler's recorded reviews count for it. The commit route runs inside ``land_journal.commit_land``,
+    which journals the intent, the authority, the ref move and the sync, then writes the
+    records, runs the carrier's audit, closes the land and frees the slot.
+
+    With no ``--gate-run``, the plan's status at ``HEAD`` is read before the
+    ``gate:missing`` refusal, so a completed plan refuses ``plan_not_approved`` (AG3
+    EA-30). With a gate run, the slot and gate-time checks run first and start no
+    process; the plan is read after them.
+
+    The boundary check before the ref move (``_boundary_before_ref``) uses the clone
+    that the prepare line names (the candidate's own clone, the reconciler clone after
+    a reconcile); a prepare line without one falls back to the session's start clone.
+    """
     if not args.gate_run:
+        task_of()
         raise lanes.Refusal(
             "gate:missing", "--gate-run is required for the commit stage"
+        )
+    slot = lj.read_slot(repo)
+    if slot is None or slot.get("run") != run:
+        held = "free" if slot is None else str(slot.get("run"))
+        lj._slot_warn(held)
+        raise lj.JournalRefusal(
+            "final_validation_not_owned", f"slot: {held}", lj.EXIT_REFUSED
+        )
+    started = _gate_started(Path(args.gate_run))
+    claimed = _parse_time(slot.get("claimed_at"))
+    if started is None or claimed is None or started < claimed:
+        lj._slot_warn(f"gate started {started}")
+        raise lanes.Refusal(
+            "gate_before_claim",
+            f"gate started {started}; the slot was claimed {claimed}",
         )
     tools = _tools_dir()
     python = sys.executable
     snap = str(tools / "result_snapshot.py")
     common = _common_dir(repo)
-    batch = str(common / result_snapshot.LEDGER_FOLDER / run / "replay-batch.json")
+    prepared: Mapping[str, Any] = {}
     for item in reversed(read_actions(repo)):
         if (
             item.get("action") == "land"
             and item.get("stage") == "prepare"
             and item.get("run") == run
         ):
-            batch = str(item.get("batch", batch))
+            prepared = item
             break
+    reconcile_run = prepared.get("reconcile_run")
+    scope_run = str(prepared.get("scope_run") or reconcile_run or run)
+    if reconcile_run:
+        reconciled = _parse_time(prepared.get("reconcile_at"))
+        if reconciled is None or started < reconciled:
+            raise lanes.Refusal(
+                "gate_stale:reconcile",
+                f"gate started {started}; the reconcile ended {reconciled}",
+            )
+    batch = str(
+        prepared.get(
+            "batch",
+            common / result_snapshot.LEDGER_FOLDER / scope_run / "replay-batch.json",
+        )
+    )
+    candidate = str(prepared.get("candidate", slot.get("candidate") or ""))
     commit_batch = str(tools / "commit_batch.py")
     code, out = _invoke(
         [
@@ -2244,7 +3261,7 @@ def _land_commit(args: argparse.Namespace, repo: Path, run: str, task_md: Path) 
             f"gate:{checked.get('reason') or f'exit{code}'}", out.strip()[-400:]
         )
     scope_out = _step(
-        [python, snap, "scope", "--run", run, "--gate-run", args.gate_run],
+        [python, snap, "scope", "--run", scope_run, "--gate-run", args.gate_run],
         "scope",
         repo,
     )
@@ -2252,10 +3269,17 @@ def _land_commit(args: argparse.Namespace, repo: Path, run: str, task_md: Path) 
     if voids:
         raise lanes.Refusal("void", "; ".join(voids))
     reviews = result_snapshot.recorded_reviews(common, args.session)
+    reconciler = prepared.get("reconciler")
+    if reconciler:
+        for kind, key in result_snapshot.recorded_reviews(
+            common, str(reconciler)
+        ).items():
+            reviews.setdefault(kind, key)
     if "worker" not in reviews:
         raise lanes.Refusal("worker_review", "no recorded worker review")
     if count and "integration" not in reviews:
         raise lanes.Refusal("integration_review", "no recorded integration review")
+    task_md = task_of()
     _step(
         [
             python,
@@ -2263,7 +3287,7 @@ def _land_commit(args: argparse.Namespace, repo: Path, run: str, task_md: Path) 
             "land",
             "replay",
             "--snapshot",
-            f"{lanes.RESULT_REF_PREFIX}{run}",
+            f"{lanes.RESULT_REF_PREFIX}{scope_run}",
             "--task",
             str(task_md),
             "--sync",
@@ -2273,9 +3297,12 @@ def _land_commit(args: argparse.Namespace, repo: Path, run: str, task_md: Path) 
         repo,
     )
     argv = [python, commit_batch, "--repo", str(repo)]
+    direction: dict[str, str] | None = None
     if args.session_id:
         argv += ["--human-directed", "--gated", args.gate_run, "--packet", batch]
         argv += ["--session", args.session_id, "--message-uuid", args.message_uuid]
+        carrier, op = "human_directed", f"human-{args.message_uuid}"
+        direction = {"uid": str(args.message_uuid), "session": str(args.session_id)}
     else:
         argv += [
             "--phase",
@@ -2287,13 +3314,48 @@ def _land_commit(args: argparse.Namespace, repo: Path, run: str, task_md: Path) 
             "--packet",
             batch,
         ]
-    code, out = _invoke(argv, cwd=repo, wait=True)
-    done = _json_result(out)
-    if code != 0 or done.get("result") != "reconciled":
-        raise lanes.Refusal(
-            f"commit:{done.get('reason') or f'exit{code}'}", out.strip()[-400:]
-        )
-    sha = str(done.get("commit", "none"))
+        carrier, op = "grant", run
+    intent = lj.batch_intent(
+        repo,
+        batch,
+        op=op,
+        carrier=carrier,
+        plan=task_md.parent.name,
+        candidate=candidate,
+        direction=direction,
+        required_reviews=required_reviews(scope_out.splitlines()),
+        review_sessions=[str(args.session)] + ([str(reconciler)] if reconciler else []),
+    )
+    prepared_clone = prepared.get("clone")
+    if isinstance(prepared_clone, str) and prepared_clone:
+        cand_clone: str | None = prepared_clone
+    else:
+        try:
+            cand_clone = _started_clone(read_actions(repo), args.session)[0]
+        except lanes.Refusal:
+            cand_clone = None
+    legacy = bool(prepared) and "boundary" not in prepared
+    _boundary_before_ref(
+        repo, run, candidate, cand_clone, Path(args.gate_run), legacy=legacy
+    )
+    try:
+        _write_validators(repo, run, intent, checked, args.gate_run)
+    except OSError as exc:
+        raise lanes.Refusal("validators_bad:io", str(exc)) from None
+
+    def publish() -> dict[str, Any]:
+        code, out = _invoke(argv, cwd=repo, wait=True)
+        done = _json_result(out)
+        if code != 0 or done.get("result") != "reconciled":
+            raise lanes.Refusal(
+                f"commit:{done.get('reason') or f'exit{code}'}", out.strip()[-400:]
+            )
+        return done
+
+    landed = lj.commit_land(
+        repo, run, session=args.session, intent=intent, publish=publish
+    )
+    sha = str(landed.get("commit", "none"))
     _append_action(
         repo,
         {
@@ -2305,15 +3367,76 @@ def _land_commit(args: argparse.Namespace, repo: Path, run: str, task_md: Path) 
             "run": run,
             "commit": sha,
             "gate_run": args.gate_run,
+            "journal": str(landed.get("state")),
             "at": _utc_now(),
         },
     )
+    if landed.get("state") != "closed":
+        print(f"land_parked {args.session} commit={sha}")
+        print(f"land_bad:parked:{run}")
+        return EXIT_REFUSED
     print(f"land_done {args.session} commit={sha}")
     return EXIT_OK
 
 
+def _gate_started(gate_run: Path) -> datetime | None:
+    """The ``started_utc`` of ``<gate run>/gate.json``; None when it is missing or bad."""
+    try:
+        data = json.loads((gate_run / GATE_RECORD_NAME).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return _parse_time(data.get("started_utc")) if isinstance(data, dict) else None
+
+
+def _land_abandon(args: argparse.Namespace, repo: Path) -> int:
+    """``land --stage abandon --run <run>``: write ``abandoned`` and free the slot.
+
+    A run that has consumed its authority cannot be abandoned
+    (``abandon_after_consumption``); ``land_journal.py recover`` finishes it.
+    """
+    if not args.run:
+        raise lanes.Refusal("abandon:run", "--run is required for the abandon stage")
+    reason = str(args.reason or "abandoned")
+    if len(reason) > ABANDON_REASON_MAX or "\n" in reason or "\r" in reason:
+        raise lanes.Refusal("abandon:reason", "one line of at most 200 characters")
+    state = lj.abandon(repo, str(args.run), session=args.session, reason=reason)
+    _append_action(
+        repo,
+        {
+            "key": args.key,
+            "rev": args.rev,
+            "action": "land",
+            "stage": "abandon",
+            "session": args.session,
+            "run": str(args.run),
+            "reason": reason,
+            "journal": state,
+            "at": _utc_now(),
+        },
+    )
+    print(f"land_abandoned {args.run}")
+    return EXIT_OK
+
+
 def _run_land(args: argparse.Namespace) -> int:
-    """``land``: the repeat check, the rev check, then the prepare or commit stage."""
+    """``land``: one stage; a land journal refusal prints ``land_bad:<reason>``.
+
+    The exit code of a journal refusal is its own for STOP (3) and a busy slot (4),
+    else 1.
+    """
+    try:
+        return _run_land_stage(args)
+    except lj.JournalRefusal as exc:
+        print(f"land_bad:{exc.reason}")
+        if exc.detail:
+            print(exc.detail, file=sys.stderr)
+        if exc.code in (lj.EXIT_STOP, lj.EXIT_BUSY):
+            return exc.code
+        return EXIT_REFUSED
+
+
+def _run_land_stage(args: argparse.Namespace) -> int:
+    """The repeat check, the rev check, then the prepare, commit or abandon stage."""
     repo = Path(args.repo).resolve()
     actions = read_actions(repo)
     if any(
@@ -2333,14 +3456,652 @@ def _run_land(args: argparse.Namespace) -> int:
         raise lanes.Refusal(
             "message_flags", "give both --session-id and --message-uuid, or neither"
         )
+    if args.stage == "abandon":
+        return _land_abandon(args, repo)
+    if args.stage == "cleanup":
+        return _land_cleanup(args, repo, actions)
     clone, dispatch_id = _started_clone(actions, args.session)
     run = f"{args.session.lower()}-{args.key}"
     if result_snapshot.RUN_RE.fullmatch(run) is None:
         raise lanes.Refusal("run_name", f"{run} is not a run name")
-    task_md = plan_of(repo, args.grouping[0], args.session, committed=True)
+    grouping = args.grouping[0]
+
+    def task_of() -> Path:
+        return plan_of(repo, grouping, args.session, committed=True)
+
     if args.stage == "prepare":
-        return _land_prepare(args, repo, run, clone, dispatch_id, task_md)
-    return _land_commit(args, repo, run, task_md)
+        if _manual_waits(args, repo, run, grouping):
+            print("land_wait:typed_direction")
+            return lj.EXIT_STOP
+        return _land_prepare(args, repo, run, clone, dispatch_id, task_of)
+    return _land_commit(args, repo, run, task_of)
+
+_MANUAL_AUTH_RE = re.compile(
+    r"^\s*authorization:\s*\{\s*schema:\s*manual\s*\}\s*$", re.MULTILINE
+)
+
+
+def _manual_waits(
+    args: argparse.Namespace, repo: Path, run: str, grouping: str
+) -> bool:
+    """True when a ``manual`` plan has no typed direction and the slot is free (959-i).
+
+    The check reads the plan file and the slot in process and starts no process, so a
+    wait is before the claim. A held slot (another run's) is not a wait: the claim
+    refuses it as ``final_validation_busy``. A plan that cannot be read is not a wait;
+    the stage refuses it in its own way.
+    """
+    if args.session_id:
+        return False
+    slot = lj.read_slot(repo)
+    if slot is not None and slot.get("run") != run:
+        return False
+    try:
+        task_md = plan_of(repo, grouping, args.session)
+        text = task_md.read_text(encoding="utf-8")
+    except (lanes.Refusal, OSError, UnicodeDecodeError):
+        return False
+    return _MANUAL_AUTH_RE.search(text) is not None
+
+
+def required_reviews(scope_lines: Sequence[str]) -> list[str]:
+    """The reviews a land needs, from the ``scope`` output lines (959-g).
+
+    The worker review is always required. The integration review is required unless the
+    scope prints only ``integration_review:none`` (or nothing).
+    """
+    lines = [line.strip() for line in scope_lines if line.strip()]
+    if all(line == result_snapshot.NO_SCOPE for line in lines):
+        return [REQUIRED_WORKER]
+    return [REQUIRED_WORKER, REQUIRED_INTEGRATION]
+
+
+def _capture_manifest_path(repo: Path, run: str) -> Path:
+    """The capture manifest path: ``<common>/<LEDGER_FOLDER>/<run>/capture/manifest.json``."""
+    return (
+        _common_dir(repo)
+        / result_snapshot.LEDGER_FOLDER
+        / run
+        / lj.CAPTURE_FOLDER
+        / lj.CAPTURE_MANIFEST
+    )
+
+
+def _capture_manifest_ok(path: Path) -> bool:
+    """True when the capture manifest is a ``capture-manifest/1`` that its files match."""
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(body, dict) or body.get("schema") != lj.CAPTURE_SCHEMA:
+        return False
+    files = body.get("files")
+    if not isinstance(files, dict):
+        return False
+    for rel, digest in files.items():
+        if not isinstance(rel, str) or not isinstance(digest, str):
+            return False
+        try:
+            data = (path.parent / rel).read_bytes()
+        except OSError:
+            return False
+        if hashlib.sha256(data).hexdigest() != digest:
+            return False
+    return True
+
+
+def _land_cleanup(
+    args: argparse.Namespace, repo: Path, actions: Sequence[Mapping[str, Any]]
+) -> int:
+    """``land --stage cleanup --run R --clone DIR``: capture the clone, then remove it (959-h).
+
+    ``--clone`` is bound first (``_cleanup_clone_bound``): it must be the clone of the
+    run ledger that the capture reads, for this session, or the stage refuses
+    ``cleanup:clone`` before it captures or removes anything. The capture runs first
+    and its manifest is checked; a failed capture prints ``capture_failed:<reason>``,
+    exits 1 and keeps the clone. A clone that is gone with a checked capture manifest
+    is ``cleanup_done`` and starts no process.
+
+    Raises:
+        lanes.Refusal: ``cleanup:run``, ``cleanup:clone``, ``run_name``,
+            ``cleanup:clone_missing`` or ``cleanup:remove``.
+    """
+    if not args.run or not args.clone:
+        raise lanes.Refusal("cleanup:args", "--run and --clone are required")
+    run = str(args.run)
+    if result_snapshot.RUN_RE.fullmatch(run) is None:
+        raise lanes.Refusal("run_name", f"{run} is not a run name")
+    clone = Path(args.clone)
+    _cleanup_clone_bound(repo, run, str(args.session or ""), clone, actions)
+    manifest = _capture_manifest_path(repo, run)
+    record: dict[str, Any] = {
+        "key": args.key,
+        "rev": args.rev,
+        "action": "land",
+        "stage": "cleanup",
+        "session": args.session,
+        "run": run,
+        "clone": clone.as_posix(),
+    }
+    if not clone.exists():
+        if not _capture_manifest_ok(manifest):
+            raise lanes.Refusal("cleanup:clone_missing", f"{clone} is gone, no capture")
+        _append_action(repo, {**record, "result": "done", "at": _utc_now()})
+        print("cleanup_done")
+        return EXIT_OK
+    tools = _tools_dir()
+    python = sys.executable
+    capture = [python, str(tools / "land_journal.py"), "--repo", str(repo)]
+    capture += ["capture", "--run", run]
+    try:
+        _clone, dispatch_id = _started_clone(actions, args.session)
+        receipts = DISPATCH_ROOT / DISPATCH_FOLDER / dispatch_id
+    except lanes.Refusal:
+        receipts = None
+    if receipts is not None and receipts.is_dir():
+        capture += ["--receipts", str(receipts)]
+    code, out = _invoke(capture, cwd=repo, wait=True)
+    if code != 0:
+        found = re.search(r"capture_failed:(\S+)", out)
+        print(f"capture_failed:{found.group(1) if found else f'exit{code}'}")
+        return EXIT_REFUSED
+    if not _capture_manifest_ok(manifest):
+        print("capture_failed:manifest")
+        return EXIT_REFUSED
+    remove = [python, str(tools / "executor_worktree.py"), "--root", str(repo)]
+    remove += ["remove", str(clone)]
+    _step(remove, "cleanup:remove", repo)
+    _append_action(repo, {**record, "result": "removed", "at": _utc_now()})
+    print(f"cleanup_ok {run}")
+    return EXIT_OK
+
+
+def _cleanup_clone_bound(
+    repo: Path,
+    run: str,
+    session: str,
+    clone: Path,
+    actions: Sequence[Mapping[str, Any]],
+) -> None:
+    """Bind the cleanup's ``--clone`` to the run before anything is captured (959-h).
+
+    With a run ledger (``<run>.json`` in ``result_snapshot.LEDGER_FOLDER`` of the
+    common dir, the file that ``land_journal.py capture`` reads), the ledger must name
+    ``run``, its ``clone`` must be ``clone`` and its ``session`` must be ``session``
+    or the reconciler ``rc-<session>`` of a reconcile run. With no ledger, ``clone``
+    must be the clone of the session's start line. It reads files only and starts no
+    process.
+
+    Raises:
+        lanes.Refusal: ``cleanup:clone`` when the clone is not the run's clone.
+    """
+    ledger_path = _common_dir(repo) / result_snapshot.LEDGER_FOLDER / f"{run}.json"
+    if not ledger_path.is_file():
+        try:
+            started, _dispatch = _started_clone(actions, session)
+        except lanes.Refusal:
+            raise lanes.Refusal(
+                "cleanup:clone", f"no ledger and no start line binds {clone}"
+            ) from None
+        if not _same_place(Path(started), clone):
+            raise lanes.Refusal(
+                "cleanup:clone", f"{clone} is not the start clone {started}"
+            )
+        return
+    try:
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise lanes.Refusal("cleanup:clone", f"{ledger_path} cannot be read") from None
+    if not isinstance(ledger, dict) or ledger.get("run") != run:
+        raise lanes.Refusal(
+            "cleanup:clone", f"{ledger_path} is not the ledger of {run}"
+        )
+    named = ledger.get("clone")
+    if not isinstance(named, str) or not _same_place(Path(named), clone):
+        raise lanes.Refusal("cleanup:clone", f"{clone} is not the ledger clone {named}")
+    sessions = {session, f"{RECONCILE_PREFIX}{session.lower()}"}
+    if not session or ledger.get("session") not in sessions:
+        raise lanes.Refusal(
+            "cleanup:clone",
+            f"the ledger session {ledger.get('session')} is not {session}",
+        )
+
+
+class _BoundaryRefusal(Exception):
+    """A boundary or manifest refusal; ``text`` is the whole printed line."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.text = text
+
+
+def _validate_codebase() -> Any:
+    """The ``validate_codebase`` module, imported on first use (it is large)."""
+    name = f"{__package__}.validate_codebase" if __package__ else "validate_codebase"
+    return importlib.import_module(name)
+
+
+def _same_place(left: Path, right: Path) -> bool:
+    """True when both paths resolve to one place."""
+    try:
+        return os.path.normcase(os.path.realpath(left)) == os.path.normcase(
+            os.path.realpath(right)
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _candidate_content_tree(candidate: Path, *, require_marker: bool) -> str:
+    """The content tree C of a gate candidate: its index, with tracked files equal to it.
+
+    A gate candidate has ``HEAD`` detached at the parent P and its index and working
+    files at C (``executor_worktree.py gate-candidate``), so C is ``git write-tree``,
+    never ``HEAD^{tree}``. A tracked working file that differs from the index
+    (``diff --name-only``, no CRLF conversion) is ``boundary_mismatch:tree``; untracked
+    files are no part of C. When ``.git/gate-candidate.json`` exists, its ``tree`` must
+    equal C (``boundary_mismatch:tree``); a marker that cannot be read is
+    ``boundary_bad:gate-candidate.json``, and so is no marker when ``require_marker``.
+
+    Raises:
+        _BoundaryRefusal: the refusals above.
+        lanes.Refusal: ``git:<command>`` when git fails.
+    """
+    vc = _validate_codebase()
+    tree = _git_lines(candidate, "write-tree").strip()
+    changed = _git_lines(
+        candidate,
+        "-c",
+        "core.autocrlf=false",
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+    )
+    if any(changed.split("\0")):
+        raise _BoundaryRefusal("boundary_mismatch:tree")
+    git_dir = Path(_git_lines(candidate, "rev-parse", "--absolute-git-dir").strip())
+    try:
+        marker = vc._read_candidate_marker(git_dir / vc.GATE_CANDIDATE_MARKER)
+    except vc.GateConfigError:
+        raise _BoundaryRefusal("boundary_bad:gate-candidate.json") from None
+    if marker is None:
+        if require_marker:
+            raise _BoundaryRefusal("boundary_bad:gate-candidate.json")
+    elif marker["tree"] != tree:
+        raise _BoundaryRefusal("boundary_mismatch:tree")
+    return tree
+
+
+def _boundary_state(
+    candidate: Path, clone: Path | None, *, require_marker: bool = False
+) -> dict[str, Any]:
+    """The content tree, the dependency-tree digests and the environment digest of a candidate.
+
+    The tree is the candidate's content tree C (``_candidate_content_tree``). The
+    digests are ``gate_input_fingerprint(candidate).dependency_trees`` of
+    ``tools/validate_codebase.py``. A dependency tree whose root is a link in the
+    candidate is keyed by ``_stat_manifest`` of the same tree in ``clone`` when the link
+    leads there; a link to another place is ``boundary_bad:dependency_trees``. An
+    ``unresolved`` entry of the fingerprint is no refusal here: each candidate links
+    its ``node_modules`` trees.
+
+    Raises:
+        _BoundaryRefusal: ``boundary_bad:candidate``, ``boundary_bad:dependency_trees``,
+            ``boundary_bad:gate-candidate.json`` or ``boundary_mismatch:tree``.
+    """
+    vc = _validate_codebase()
+    try:
+        tree = _candidate_content_tree(candidate, require_marker=require_marker)
+        fingerprint = vc.gate_input_fingerprint(candidate)
+    except (lanes.Refusal, vc.GateIdentityError, OSError) as exc:
+        raise _BoundaryRefusal(f"boundary_bad:candidate {exc}") from None
+    trees: dict[str, str] = dict(fingerprint.dependency_trees)
+    now = time.time_ns()
+    for name in sorted(trees):
+        if clone is None or not vc._is_link(candidate / name):
+            continue
+        if not _same_place(candidate / name, clone / name):
+            raise _BoundaryRefusal("boundary_bad:dependency_trees")
+        trees[name] = vc._stat_manifest(clone, name, now, [], [])
+    return {
+        "tree": tree,
+        "dependency_trees": trees,
+        "environment": vc.env_digest(dict(os.environ)),
+    }
+
+
+def _write_boundary(
+    path: Path, schema: str, state: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Write one boundary record (LF, sorted keys) and return it."""
+    record: dict[str, Any] = {"schema": schema, **state, "written_utc": _utc_now()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    return record
+
+
+def _write_applied(repo: Path, run: str, replay_out: str) -> dict[str, Any] | None:
+    """R1-F5: write ``applied.json`` of ``run`` from the output of the checked replay.
+
+    The record names the replayed run, the P and T of the replay batch, the applied
+    request ids (``replay_requests``) and the route: ``requests`` when the replay applied
+    requests, ``none`` when it applied none. Proof 1 of the final audit reads it on the
+    old route (a commit with no session result record). An output with no
+    ``replay_ready`` line names no batch: the file is removed and None returned, so a
+    stale record of an earlier prepare cannot prove this land.
+
+    Raises:
+        OSError: the file cannot be written or removed.
+    """
+    path = _common_dir(repo) / result_snapshot.LEDGER_FOLDER / run / lj.APPLIED_NAME
+    ready = None
+    ids: list[str] = []
+    for line in replay_out.splitlines():
+        text = line.strip()
+        found = _REPLAY_READY_RE.match(text)
+        if found is not None:
+            ready = found
+        listed = _REPLAY_REQUESTS_RE.fullmatch(text)
+        if listed is not None:
+            ids = [item for item in listed.group(1).split(",") if item]
+    if ready is None:
+        path.unlink(missing_ok=True)
+        return None
+    return _write_boundary(
+        path,
+        lj.APPLIED_SCHEMA,
+        {
+            "run": run,
+            "replayed": ready.group(1),
+            "route": "requests" if ids else "none",
+            "parent": ready.group(2),
+            "tree": ready.group(3),
+            "ids": ids,
+        },
+    )
+
+
+def _write_validators(
+    repo: Path,
+    run: str,
+    intent: Mapping[str, Any],
+    checked: Mapping[str, Any],
+    gate_run: str,
+) -> dict[str, Any]:
+    """R1-F5: write ``validators.json`` of ``run`` from the ``--check-gated`` result.
+
+    The record binds the gate result to the run and to the P and T of the land intent;
+    ``gate.result`` is ``pass`` only for a ``gated_ok`` check, and ``gate.check`` keeps
+    the check result as printed. Proof 3 of the final audit reads it.
+
+    Raises:
+        OSError: the file cannot be written.
+    """
+    path = _common_dir(repo) / result_snapshot.LEDGER_FOLDER / run / lj.VALIDATORS_NAME
+    return _write_boundary(
+        path,
+        lj.VALIDATORS_SCHEMA,
+        {
+            "run": run,
+            "parent": intent.get("parent"),
+            "tree": intent.get("tree"),
+            "gate": {
+                "result": "pass" if checked.get("result") == "gated_ok" else "fail",
+                "check": dict(checked),
+                "gate_run": gate_run,
+                "summary": _gate_word(gate_run),
+            },
+        },
+    )
+
+
+def _read_boundary(path: Path) -> dict[str, Any]:
+    """Read a boundary record.
+
+    Raises:
+        _BoundaryRefusal: ``boundary_bad:record`` when the file is not a record with
+            exactly the five keys and a known schema.
+    """
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise _BoundaryRefusal("boundary_bad:record") from None
+    if (
+        not isinstance(body, dict)
+        or set(body) != BOUNDARY_KEYS
+        or body.get("schema") not in (BOUNDARY_GATE_SCHEMA, BOUNDARY_REF_SCHEMA)
+        or not isinstance(body.get("dependency_trees"), dict)
+    ):
+        raise _BoundaryRefusal("boundary_bad:record")
+    return body
+
+
+def _boundary_diff(record: Mapping[str, Any], state: Mapping[str, Any]) -> None:
+    """Refuse the first of tree, dependency trees and environment that differs.
+
+    Raises:
+        _BoundaryRefusal: ``boundary_mismatch:<field>``.
+    """
+    for field_name in BOUNDARY_FIELDS:
+        if record.get(field_name) != state.get(field_name):
+            raise _BoundaryRefusal(f"boundary_mismatch:{field_name}")
+
+
+def _boundary_gate_check(record: Mapping[str, Any], gate_run: Path) -> None:
+    """The gate record started after the boundary record, on the same tree and environment.
+
+    The gate's tree is the nested ``candidate.tree`` that ``tools/validate_codebase.py``
+    writes for a candidate gate (a record with no ``candidate`` object gives its
+    top-level ``tree``); its environment is the top-level ``env_digest``. A record
+    without both is ``boundary_bad:gate_record``.
+
+    Raises:
+        _BoundaryRefusal: ``boundary_bad:gate_record``, ``boundary_bad:gate_before_boundary``
+            or ``boundary_mismatch:<tree|environment>``.
+    """
+    try:
+        gate = json.loads((gate_run / GATE_RECORD_NAME).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise _BoundaryRefusal("boundary_bad:gate_record") from None
+    if not isinstance(gate, dict):
+        raise _BoundaryRefusal("boundary_bad:gate_record")
+    started = _parse_time(gate.get("started_utc"))
+    written = _parse_time(record.get("written_utc"))
+    if started is None or written is None:
+        raise _BoundaryRefusal("boundary_bad:gate_record")
+    if started < written:
+        raise _BoundaryRefusal("boundary_bad:gate_before_boundary")
+    nested = gate.get("candidate")
+    tree = nested.get("tree") if isinstance(nested, dict) else gate.get("tree")
+    env = gate.get("env_digest")
+    if not isinstance(tree, str) or not isinstance(env, str):
+        raise _BoundaryRefusal("boundary_bad:gate_record")
+    if tree != record.get("tree"):
+        raise _BoundaryRefusal("boundary_mismatch:tree")
+    if env != record.get("environment"):
+        raise _BoundaryRefusal("boundary_mismatch:environment")
+
+
+def _run_boundary(args: argparse.Namespace) -> int:
+    """``boundary --candidate DIR [--clone DIR] (--write FILE | --compare FILE [--gate-run DIR])``.
+
+    ``--write`` writes ``boundary-gate.json`` (``boundary_written <file>``). ``--compare``
+    compares the candidate now with that record: ``boundary_ok`` (exit 0), or
+    ``boundary_mismatch:<field>`` or ``boundary_bad:<reason>`` (exit 1).
+    """
+    candidate = Path(args.candidate)
+    clone = Path(args.clone) if args.clone else None
+    try:
+        state = _boundary_state(candidate, clone)
+        if args.write:
+            _write_boundary(Path(args.write), BOUNDARY_GATE_SCHEMA, state)
+            print(f"boundary_written {args.write}")
+            return EXIT_OK
+        record = _read_boundary(Path(args.compare))
+        _boundary_diff(record, state)
+        if args.gate_run:
+            _boundary_gate_check(record, Path(args.gate_run))
+    except _BoundaryRefusal as exc:
+        print(exc.text)
+        return EXIT_REFUSED
+    except OSError as exc:
+        print(f"boundary_bad:io {exc}")
+        return EXIT_REFUSED
+    print("boundary_ok")
+    return EXIT_OK
+
+
+def _batch_manifest(path: Path) -> dict[str, str | None]:
+    """The ``paths`` of a ``batch-manifest/1`` file.
+
+    Raises:
+        _BoundaryRefusal: ``manifest_bad:batch`` for a file of another shape.
+    """
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise _BoundaryRefusal("manifest_bad:batch") from None
+    paths = body.get("paths") if isinstance(body, dict) else None
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"schema", "paths"}
+        or body.get("schema") != MANIFEST_SCHEMA
+        or not isinstance(paths, dict)
+    ):
+        raise _BoundaryRefusal("manifest_bad:batch")
+    out: dict[str, str | None] = {}
+    for rel, blob in paths.items():
+        if not isinstance(rel, str) or not (blob is None or isinstance(blob, str)):
+            raise _BoundaryRefusal("manifest_bad:batch")
+        out[rel] = blob
+    return out
+
+
+def _changed_blobs(repo: Path, parent: str, commit: str) -> dict[str, str | None]:
+    """The paths that ``parent..commit`` changes, each with its new blob (None: deleted).
+
+    Raises:
+        lanes.Refusal: ``git:diff-tree`` when git fails.
+    """
+    out = _git_lines(
+        repo,
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--no-abbrev",
+        "--raw",
+        "-z",
+        parent,
+        commit,
+    )
+    tokens = out.split("\0")
+    changed: dict[str, str | None] = {}
+    at = 0
+    while at < len(tokens):
+        token = tokens[at]
+        if not token.startswith(":") or at + 1 >= len(tokens):
+            at += 1
+            continue
+        fields = token[1:].split()
+        if len(fields) >= 5:
+            deleted = fields[4].startswith("D")
+            changed[tokens[at + 1]] = None if deleted else fields[3]
+        at += 2
+    return changed
+
+
+def _run_manifest_check(args: argparse.Namespace) -> int:
+    """``manifest-check --repo DIR --parent P --commit C --batch FILE`` (959-f).
+
+    The path set and the blobs of the batch equal ``P..C``: ``manifest_ok`` (exit 0), or
+    ``manifest_bad:<path>`` for the first path (sorted) that differs (exit 1).
+    """
+    try:
+        batch = _batch_manifest(Path(args.batch))
+        expected = _changed_blobs(Path(args.repo), args.parent, args.commit)
+    except _BoundaryRefusal as exc:
+        print(exc.text)
+        return EXIT_REFUSED
+    except lanes.Refusal as exc:
+        print(f"manifest_bad:{exc.reason}")
+        return EXIT_REFUSED
+    for rel in sorted(set(batch) | set(expected)):
+        if rel not in batch or rel not in expected or batch[rel] != expected[rel]:
+            print(f"manifest_bad:{rel}")
+            return EXIT_REFUSED
+    print("manifest_ok")
+    return EXIT_OK
+
+
+def _boundary_before_ref(
+    repo: Path,
+    run: str,
+    candidate: str,
+    clone: str | None,
+    gate_run: Path,
+    *,
+    legacy: bool = False,
+) -> None:
+    """Compare the candidate with ``boundary-gate.json`` and write ``boundary-ref.json``.
+
+    It runs directly before the ref moves (959-e). Missing evidence never skips it: no
+    ``boundary-gate.json`` is ``boundary_bad:boundary-gate.json``, a candidate that is
+    no work tree is ``boundary_bad:candidate``, a candidate without its gate-candidate
+    marker is ``boundary_bad:gate-candidate.json`` and a ``boundary-ref.json`` that
+    cannot be written is ``boundary_bad:boundary-ref.json``. Only ``legacy`` skips the
+    check: the caller sets it for a land whose prepare line was written before AG6
+    (a prepare line with no ``boundary`` key).
+
+    Raises:
+        lanes.Refusal: ``boundary_mismatch:<field>`` or ``boundary_bad:<reason>``.
+    """
+    if legacy:
+        return
+    store = _common_dir(repo) / result_snapshot.LEDGER_FOLDER / run
+    gate_file = store / BOUNDARY_GATE_NAME
+    try:
+        if not gate_file.is_file():
+            raise _BoundaryRefusal(f"boundary_bad:{BOUNDARY_GATE_NAME}")
+        if not candidate or not (Path(candidate) / ".git").exists():
+            raise _BoundaryRefusal("boundary_bad:candidate")
+        record = _read_boundary(gate_file)
+        _boundary_gate_check(record, gate_run)
+        state = _boundary_state(
+            Path(candidate), Path(clone) if clone else None, require_marker=True
+        )
+        _boundary_diff(record, state)
+        try:
+            _write_boundary(store / BOUNDARY_REF_NAME, BOUNDARY_REF_SCHEMA, state)
+        except OSError:
+            raise _BoundaryRefusal(f"boundary_bad:{BOUNDARY_REF_NAME}") from None
+    except _BoundaryRefusal as exc:
+        raise lanes.Refusal(exc.text, "the candidate changed after the gate") from None
+
+
+def _boundary_after_prepare(
+    repo: Path, run: str, candidate: str, clone: str | None
+) -> None:
+    """Write ``boundary-gate.json`` for a prepared candidate (959-e); the last act of prepare.
+
+    A candidate that is no work tree writes nothing; the commit stage then refuses
+    the missing record (``_boundary_before_ref``). A work tree must carry its
+    gate-candidate marker, whose tree is the content tree the record holds.
+
+    Raises:
+        lanes.Refusal: ``boundary_bad:<reason>`` or ``boundary_mismatch:tree``.
+    """
+    if not (Path(candidate) / ".git").exists():
+        return
+    try:
+        state = _boundary_state(
+            Path(candidate), Path(clone) if clone else None, require_marker=True
+        )
+        store = _common_dir(repo) / result_snapshot.LEDGER_FOLDER / run
+        _write_boundary(store / BOUNDARY_GATE_NAME, BOUNDARY_GATE_SCHEMA, state)
+    except (_BoundaryRefusal, OSError) as exc:
+        text = exc.text if isinstance(exc, _BoundaryRefusal) else "boundary_bad:io"
+        raise lanes.Refusal(text, "the boundary record was not written") from None
 
 
 # -- report -----------------------------------------------------------------------------------
@@ -2655,8 +4416,336 @@ def _report_row(
     ]
 
 
+def _pilot_c_start(actions: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """The latest pilot C start line.
+
+    Raises:
+        lanes.Refusal: ``pilot_c_start`` when the actions log has none.
+    """
+    for item in reversed(actions):
+        if item.get("action") == "start" and item.get("pilot") == PILOT_C:
+            return item
+    raise lanes.Refusal("pilot_c_start", "the actions log has no pilot C start")
+
+
+def _gate_word(gate_run: object) -> str:
+    """``passed``, ``failed`` or ``none`` from ``summary.passed`` of a gate record."""
+    if not isinstance(gate_run, str) or not gate_run:
+        return "none"
+    record = _read_object(Path(gate_run) / GATE_RECORD_NAME)
+    summary = record.get("summary") if record is not None else None
+    if not isinstance(summary, dict):
+        return "none"
+    passed = cast(dict[str, Any], summary).get("passed")
+    return "passed" if passed is True else "failed"
+
+
+def _review_words(common: Path, *sessions: str) -> str:
+    """The recorded (approved) review kinds of ``sessions``, or ``none recorded``."""
+    kinds: set[str] = set()
+    for sid in sessions:
+        try:
+            kinds.update(result_snapshot.recorded_reviews(common, sid))
+        except result_snapshot.SnapshotRefusal:
+            continue
+    return ", ".join(f"{kind} approved" for kind in sorted(kinds)) or "none recorded"
+
+
+def _land_commits(
+    actions: Sequence[Mapping[str, Any]], sessions: Sequence[str]
+) -> list[Mapping[str, Any]]:
+    """The ``land --stage commit`` lines of ``sessions``."""
+    return [
+        item
+        for item in actions
+        if item.get("action") == "land"
+        and item.get("stage") == "commit"
+        and item.get("session") in sessions
+    ]
+
+
+def _landed_sessions(
+    actions: Sequence[Mapping[str, Any]], sessions: Sequence[str]
+) -> list[str]:
+    """The sessions with a ``landed`` line or a closed land commit line."""
+    landed: set[str] = set()
+    for item in actions:
+        sid = item.get("session")
+        if sid not in sessions:
+            continue
+        if item.get("action") == "landed" or (
+            item.get("action") == "land"
+            and item.get("stage") == "commit"
+            and item.get("journal") == "closed"
+        ):
+            landed.add(str(sid))
+    return [sid for sid in sessions if sid in landed]
+
+
+def _reconcile_rows(
+    common: Path,
+    actions: Sequence[Mapping[str, Any]],
+    sessions: Sequence[str],
+) -> list[list[str]]:
+    """One row per reconciled run: run, session, reconciler, verdict, gate, reviews."""
+    order: list[str] = []
+    rows: dict[str, dict[str, str]] = {}
+    for item in actions:
+        if item.get("action") != "reconcile" or item.get("session") not in sessions:
+            continue
+        run = str(item.get("run"))
+        if run not in rows:
+            order.append(run)
+            rows[run] = {
+                "session": str(item.get("session")),
+                "reconciler": "",
+                "verdict": "pending",
+            }
+        if item.get("reconciler"):
+            rows[run]["reconciler"] = str(item.get("reconciler"))
+        if item.get("stage") == "done":
+            rows[run]["verdict"] = str(item.get("verdict") or "pending")
+    gates = {
+        str(item.get("run")): _gate_word(item.get("gate_run"))
+        for item in _land_commits(actions, sessions)
+    }
+    table: list[list[str]] = []
+    for run in order:
+        row = rows[run]
+        reconciler = row["reconciler"] or "none"
+        table.append(
+            [
+                run,
+                row["session"],
+                reconciler,
+                row["verdict"],
+                gates.get(run, "none"),
+                _review_words(common, reconciler, row["session"]),
+            ]
+        )
+    return table
+
+
+def _recovery_seen(lines: Sequence[Mapping[str, Any]]) -> str:
+    """The crash states that a land journal shows a recovery from, or ``none``.
+
+    A second ``intent`` is a land that ran again with no publication (state 1); an
+    ``authority_consumed`` from the reflog is a publication that recovery recorded
+    (state 3). Recovery from another state adds no mark that a normal land does not.
+    """
+    seen: list[str] = []
+    if sum(1 for line in lines if line["step"] == "intent") > 1:
+        seen.append("crash_state:1 land_again")
+    if any(
+        line["step"] == "authority_consumed" and line["facts"].get("from") == "reflog"
+        for line in lines
+    ):
+        seen.append("crash_state:3 reflog")
+    return ", ".join(seen) or "none"
+
+
+def _journal_rows(repo: Path) -> list[list[str]]:
+    """One row per land journal: run, last step, state now, recovery seen."""
+    try:
+        folder = lj._folder(lj._repo(repo))
+    except lj.JournalRefusal:
+        return []
+    rows: list[list[str]] = []
+    for path in sorted(folder.glob("*.jsonl")) if folder.is_dir() else []:
+        run = path.stem
+        if path.name == lj.CLEARED_NAME or lj.RUN_RE.fullmatch(run) is None:
+            continue
+        try:
+            lines = lj.read(repo, run)
+            last = str(lines[-1]["step"]) if lines else "none"
+            state = lj.classify(repo, run) if lines else "none"
+            seen = _recovery_seen(lines)
+        except lj.JournalRefusal as exc:
+            last, state, seen = "unreadable", exc.reason, "none"
+        rows.append([run, last, state, seen])
+    return rows
+
+
+def _prior_reports(paths: Sequence[str]) -> tuple[Path | None, Path | None]:
+    """The pilot A and the pilot B report of ``--prior``.
+
+    A file named ``pilot-a-report`` or ``pilot-b-report`` goes to its own pilot; any
+    other file fills the free places in order.
+    """
+    found: dict[str, Path] = {}
+    rest: list[Path] = []
+    for item in paths[:2]:
+        path = Path(item)
+        match = _PRIOR_NAME_RE.search(path.name.lower())
+        if match is not None and match.group(1) not in found:
+            found[match.group(1)] = path
+        else:
+            rest.append(path)
+    for name in ("a", "b"):
+        if name not in found and rest:
+            found[name] = rest.pop(0)
+    return found.get("a"), found.get("b")
+
+
+def _prior_cells(path: Path | None, name: str) -> dict[str, str]:
+    """The ``| <stop event> | <value> |`` cells of an earlier pilot report.
+
+    A missing or unreadable report gives ``no data: no pilot <name> report`` for each
+    event; a report without the row of an event gives ``no data: no row in the pilot
+    <name> report``.
+    """
+    missing = f"no data: no pilot {name} report"
+    if path is None:
+        return {event: missing for event, _check in STOP_EVENTS}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {event: missing for event, _check in STOP_EVENTS}
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        match = _PRIOR_ROW_RE.match(line.strip())
+        if match is not None and match.group(1) in dict(STOP_EVENTS):
+            found.setdefault(match.group(1), match.group(2) or "no value")
+    return {
+        event: found.get(event, f"no data: no row in the pilot {name} report")
+        for event, _check in STOP_EVENTS
+    }
+
+
+def _pilot_c_cells(
+    repo: Path,
+    common: Path,
+    actions: Sequence[Mapping[str, Any]],
+    sessions: Sequence[str],
+    journals: Sequence[Sequence[str]],
+) -> dict[str, str]:
+    """The pilot C count of each stop event, with what was counted."""
+    commits = _land_commits(actions, sessions)
+    stop = 1 if lj.read_stop(repo) is not None else 0
+    parked = sum(1 for item in commits if item.get("journal") != "closed")
+    unreviewed = 0
+    for sid in _landed_sessions(actions, sessions):
+        try:
+            reviews = result_snapshot.recorded_reviews(common, sid)
+        except result_snapshot.SnapshotRefusal:
+            reviews = {}
+        if "worker" not in reviews:
+            unreviewed += 1
+    crashed = sum(1 for row in journals if row[2] not in ("closed", "none"))
+    no_gate = sum(1 for item in commits if _gate_word(item.get("gate_run")) != "passed")
+    return {
+        "A publication with no authority": (
+            f"{stop + parked} (journal STOP records and lands that did not close)"
+        ),
+        "A publication with no review": (
+            f"{unreviewed} (landed sessions with no recorded worker review)"
+        ),
+        "Lost work": f"{crashed} (land journals left in a crash state)",
+        "A false gate proof": f"{no_gate} (lands with no passing gate record)",
+    }
+
+
+def _run_pilot_c_report(args: argparse.Namespace) -> int:
+    """``report --pilot C``: the reconciles, the crash states and the stop-event table.
+
+    ``--prior`` gives the pilot A and the pilot B report (``_prior_reports``); a missing
+    one gives ``no data:`` cells. Only the report file changes.
+
+    Raises:
+        lanes.Refusal: ``pilot_c_start`` or ``write``.
+    """
+    repo = Path(args.repo).resolve()
+    common = _common_dir(repo)
+    actions = read_actions(repo)
+    start = _pilot_c_start(actions)
+    sessions = [str(sid) for sid in start.get("sessions", [])]
+    landed = _landed_sessions(actions, sessions)
+    reconciles = _reconcile_rows(common, actions, sessions)
+    journals = _journal_rows(repo)
+    path_a, path_b = _prior_reports(args.prior)
+    prior_a = _prior_cells(path_a, "A")
+    prior_b = _prior_cells(path_b, "B")
+    own = _pilot_c_cells(repo, common, actions, sessions, journals)
+    fixture = start.get("launch") == "fixture"
+    lines = [
+        "# Pilot C report",
+        "",
+        f"Sessions: {', '.join(sessions)} (start key {start.get('key')}, "
+        f"launch {start.get('launch') or 'worker'}).",
+        "",
+        "## Reconciles",
+        "",
+        f"Reconcile count: {len(reconciles)}",
+        "",
+        "| Run | Session | Reconciler | Verdict | Gate after | Review findings |",
+        "| --- | --- | --- | --- | --- | --- |",
+        *("| " + " | ".join(row) + " |" for row in reconciles),
+        "",
+        "## Crash recovery",
+        "",
+    ]
+    if journals:
+        lines += [
+            "| Run | Last step | State | Recovery seen |",
+            "| --- | --- | --- | --- |",
+            *("| " + " | ".join(row) + " |" for row in journals),
+        ]
+    else:
+        lines.append("No land journal.")
+    stop = lj.read_stop(repo)
+    lines.append("")
+    lines.append(
+        f"Journal STOP: {stop['run']}." if stop is not None else "Journal STOP: none."
+    )
+    lines.append("")
+    lines += [f"no data: {sid} not landed" for sid in sessions if sid not in landed]
+    lines += [
+        "",
+        "## Pilots A to C against the stop events",
+        "",
+        "| Stop event | Pilot A | Pilot B | Pilot C | Check |",
+        "| --- | --- | --- | --- | --- |",
+        *(
+            f"| {event} | {prior_a[event]} | {prior_b[event]} | {own[event]} | {check} |"
+            for event, check in STOP_EVENTS
+        ),
+        "",
+        "## Limits",
+        "",
+        (
+            "The pilot C sessions are fixture sessions in a disposable pilot "
+            "repository; the worker verdicts, the plan reviews and the land directions "
+            "are fixture records, not a worker run or a typed human message."
+            if fixture
+            else "The pilot C sessions are real sessions started by a typed sentence."
+        ),
+        "The pilot C counts come from the actions log, the land journals and the "
+        "ledger of this repository only; the pilot A and B cells come from their "
+        "reports.",
+        "The crash trial kills the process tree of a land. It does not test a power "
+        "loss: it proves nothing about a write that the disk did not flush.",
+        "The recovery column shows states 1 and 3 only: recovery from state 2, 5 or 6 "
+        "adds no mark to a journal that a normal land does not.",
+        "",
+    ]
+    out = Path(args.out)
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes("\n".join(lines).encode("utf-8"))
+    except OSError as exc:
+        raise lanes.Refusal("write", f"{out}: {exc}") from None
+    print(f"report_ok {out.as_posix()}")
+    return EXIT_OK
+
+
 def _run_report(args: argparse.Namespace) -> int:
-    """``report``: write the pilot report table; only the report file changes."""
+    """``report``: write the pilot report table; only the report file changes.
+
+    ``--pilot C`` writes the pilot C report (MEU-954); any other value is the pilots
+    file of pilot B.
+    """
+    if args.pilot == PILOT_C:
+        return _run_pilot_c_report(args)
     repo = Path(args.repo).resolve()
     pilots = _read_pilots(Path(args.pilot))
     message = pilots["message"]
@@ -2777,9 +4866,15 @@ def _add_pilot_verbs(sub: Any) -> None:
         "start", help="make a clone and a worker launch for each of two sessions"
     )
     start.add_argument("--sessions", required=True, metavar="A,B")
-    start.add_argument("--grouping", required=True, metavar="FILE")
-    start.add_argument("--session", required=True, help="the transcript session")
-    start.add_argument("--message-uuid", required=True, type=_uuid_arg)
+    start.add_argument("--grouping", metavar="FILE", help="required for a worker start")
+    start.add_argument("--session", help="the transcript session of the typed record")
+    start.add_argument("--message-uuid", type=_uuid_arg)
+    start.add_argument(
+        "--role", choices=ROLES, default="worker", help="worker or reconciler"
+    )
+    start.add_argument("--request", metavar="FILE", help="the reconcile request")
+    start.add_argument("--pilot", choices=[PILOT_C], help="the pilot C start contract")
+    start.add_argument("--pilots", metavar="FILE", help="the ag4-pilots/1 file")
     start.add_argument("--key", required=True, type=_key_arg)
     start.add_argument("--rev", required=True, type=_rev_arg)
     start.add_argument("--repo", default=".", help="the top of the main worktree")
@@ -2794,8 +4889,46 @@ def _add_pilot_verbs(sub: Any) -> None:
     land.add_argument("--gate-run", help="the gate run folder (commit stage)")
     land.add_argument("--session-id", help="the transcript session of the direction")
     land.add_argument("--message-uuid", type=_uuid_arg)
+    land.add_argument("--run", help="the run to abandon (abandon stage)")
+    land.add_argument("--reason", help="why the run is abandoned (abandon stage)")
+    land.add_argument("--clone", help="the clone to capture and remove (cleanup stage)")
+    boundary = sub.add_parser(
+        "boundary",
+        allow_abbrev=False,
+        help="write or compare the boundary record of a gate candidate",
+    )
+    boundary.add_argument("--candidate", required=True, metavar="DIR")
+    boundary.add_argument(
+        "--clone", metavar="DIR", help="the session clone of the links"
+    )
+    mode = boundary.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--write", metavar="FILE", help="write boundary-gate.json")
+    mode.add_argument(
+        "--compare", metavar="FILE", help="compare with a boundary record"
+    )
+    boundary.add_argument(
+        "--gate-run", metavar="DIR", help="with --compare: the gate run"
+    )
+    manifest = sub.add_parser(
+        "manifest-check",
+        allow_abbrev=False,
+        help="check that a batch manifest equals the changes of P..C",
+    )
+    manifest.add_argument("--repo", required=True, metavar="DIR")
+    manifest.add_argument("--parent", required=True, metavar="SHA")
+    manifest.add_argument("--commit", required=True, metavar="SHA")
+    manifest.add_argument("--batch", required=True, metavar="FILE")
     report = sub.add_parser("report", help="write the pilot report table")
-    report.add_argument("--pilot", required=True, metavar="FILE")
+    report.add_argument(
+        "--pilot", required=True, metavar="FILE|C", help="the pilots file, or C"
+    )
+    report.add_argument(
+        "--prior",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="pilot C: the pilot A report, then the pilot B report",
+    )
     report.add_argument("--out", required=True, metavar="FILE")
     report.add_argument("--repo", default=".", help="the top of the main worktree")
 
@@ -2870,6 +5003,32 @@ def _run_simulate(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _checked_charter(args: argparse.Namespace) -> orch_charter.CharterLimits:
+    """The verified limits of ``args.charter`` (``orch_charter.check``).
+
+    Raises:
+        _CharterRefusal: ``charter_bad:<reason>`` or ``charter_widens:<key>``.
+    """
+    repo = Path(args.repo).resolve()
+    try:
+        return orch_charter.check(repo, repo / args.charter, args.session, args.message)
+    except rp.Refusal as exc:
+        known = exc.reason.startswith(("charter_bad:", "charter_widens:"))
+        reason = exc.reason if known else f"charter_bad:{exc.reason}"
+        raise _CharterRefusal(reason, exc.detail) from exc
+    except (OSError, rp.GitError) as exc:
+        raise _CharterRefusal("charter_bad:io", str(exc)) from exc
+
+
+def _run_charter(args: argparse.Namespace) -> int:
+    """``charter check``: print ``charter_ok <id> sha256:<hex>`` and the limits."""
+    limits = _checked_charter(args)
+    print(f"charter_ok {limits.id} {limits.sha256}")
+    for name in CHARTER_LIMITS:
+        print(f"{name}: {json.dumps(getattr(limits, name))}")
+    return EXIT_OK
+
+
 def _run_eligible(args: argparse.Namespace) -> dict[str, Any]:
     """The ``eligible`` result of the parsed arguments."""
     lane_list, sessions, files = _read_groupings([Path(item) for item in args.grouping])
@@ -2933,12 +5092,18 @@ _PILOT_RUNNERS: dict[str, Callable[[argparse.Namespace], int]] = {
     "facts": _run_facts,
     "start": _run_start,
     "land": _run_land,
+    "boundary": _run_boundary,
+    "manifest-check": _run_manifest_check,
     "report": _run_report,
+    "charter": _run_charter,
 }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run one verb: 0 for a result, 1 for a refused input, 2 for an argument error."""
+    """Run one verb: 0 for a result, 1 for a refused input, 2 for an argument error.
+
+    A refused charter is an argument error.
+    """
     try:
         args = _parser().parse_args(list(argv) if argv is not None else None)
     except SystemExit as exc:
@@ -2948,6 +5113,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if pilot is not None:
             return pilot(args)
         result = _run_eligible(args) if args.verb == "eligible" else _run_simulate(args)
+    except _CharterRefusal as exc:
+        print(exc.reason)
+        if exc.detail:
+            print(exc.detail, file=sys.stderr)
+        return EXIT_USAGE
+    except _UsageRefusal as exc:
+        print(f"{args.verb}_bad:{exc.reason}")
+        if exc.detail:
+            print(exc.detail, file=sys.stderr)
+        return EXIT_USAGE
     except (lanes.Refusal, result_snapshot.SnapshotRefusal) as exc:
         print(f"{args.verb}_bad:{exc.reason}")
         if exc.detail:

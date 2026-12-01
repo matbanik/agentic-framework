@@ -29,9 +29,11 @@ Exit codes of ``main``: 0 done, 1 refused, 2 bad input or a bad journal, 3 STOP.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -86,6 +88,36 @@ INTENT_KEYS = (
     "paths",
     "direction",
 )
+
+# R1-F5: ``review_sessions`` names the sessions whose recorded reviews the commit stage
+# read (the session, then its reconciler); proof 2 reads the same sources.
+OPTIONAL_INTENT_KEYS = ("required_reviews", "review_sessions")
+
+REVIEW_KINDS = ("worker", "integration")
+
+WORKER_KIND = "worker"
+
+PROOF_NAMES = ("terminal_state", "verdicts", "validator", "landing_commit")
+
+EVENTS_NAME = "events.jsonl"
+
+VALIDATORS_NAME = "validators.json"
+
+APPLIED_NAME = "applied.json"
+
+VALIDATORS_SCHEMA = "validators/1"
+
+APPLIED_SCHEMA = "applied/1"
+
+RECORD_NAME = "session-result.json"
+
+PLANS_DIR = "docs/execution/plans"
+
+CAPTURE_FOLDER = "capture"
+
+CAPTURE_SCHEMA = "capture-manifest/1"
+
+CAPTURE_MANIFEST = "manifest.json"
 HUMAN_CHECKS = ("ancestor", "tree", "consumption", "paths")
 RUN_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
 # The reflog message of a commit_batch op: ``<op>``, a retry ``-r<n>``, a sub-op ``/<n>``.
@@ -97,6 +129,8 @@ LEASE_WAIT_S = 30.0
 DRIVE_LOCK_SUFFIX = ".drive.lock"
 LEGACY_REASON = "legacy"
 EXPIRED_REASON = "expired"
+
+GRANT_ACT = "exec_commit"
 
 EXIT_OK = 0
 EXIT_REFUSED = 1
@@ -405,8 +439,30 @@ def _check_intent(intent: Mapping[str, Any]) -> dict[str, Any]:
         JournalRefusal: ``land_journal_bad:intent`` (exit 2).
     """
     body = dict(intent)
-    if set(body) != set(INTENT_KEYS):
+    extra = set(body) - set(INTENT_KEYS)
+    if not set(INTENT_KEYS) <= set(body) or not extra <= set(OPTIONAL_INTENT_KEYS):
         raise JournalRefusal("land_journal_bad:intent", "keys", EXIT_BAD)
+    if "required_reviews" in body:
+        required = body["required_reviews"]
+        if (
+            not isinstance(required, list)
+            or any(item not in REVIEW_KINDS for item in cast(list[Any], required))
+            or len(set(cast(list[Any], required))) != len(cast(list[Any], required))
+        ):
+            raise JournalRefusal(
+                "land_journal_bad:intent", "required_reviews", EXIT_BAD
+            )
+    if "review_sessions" in body:
+        sessions = body["review_sessions"]
+        if (
+            not isinstance(sessions, list)
+            or not sessions
+            or not all(
+                isinstance(item, str) and item for item in cast(list[Any], sessions)
+            )
+            or len(set(cast(list[Any], sessions))) != len(cast(list[Any], sessions))
+        ):
+            raise JournalRefusal("land_journal_bad:intent", "review_sessions", EXIT_BAD)
     if body["carrier"] not in CARRIERS:
         raise JournalRefusal("land_journal_bad:intent", "carrier", EXIT_BAD)
     for key in ("parent", "tree"):
@@ -740,11 +796,19 @@ def batch_intent(
     plan: str,
     candidate: str,
     direction: Mapping[str, Any] | None,
+    required_reviews: Sequence[str] | None = None,
+    review_sessions: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """The intent of a land of the packet or batch file ``batch``: P, T and the paths.
 
     T is the tree that the packets end with on P (``commit_batch.batch_tree``, the tree
     that the gate candidate and the gated land build), so it is known before publication.
+    ``required_reviews`` (``worker`` and, for a non-empty integration scope,
+    ``integration``) goes in the intent only when given: the final audit then holds the
+    four proofs. ``review_sessions`` (R1-F5: the session and its reconciler, in the
+    order the commit stage read their reviews) goes in only when given: proof 2 then
+    reads the reviews of those sessions, and proofs 1 and 3 need ``applied.json`` and
+    ``validators.json`` bound to P and to the tree of C.
 
     Raises:
         JournalRefusal: ``intent:<reason>`` (exit 1) when the file does not parse or git
@@ -759,19 +823,22 @@ def batch_intent(
         raise JournalRefusal(f"intent:{exc.reason}", exc.detail, EXIT_REFUSED) from exc
     except (rp.GitError, OSError) as exc:
         raise JournalRefusal("intent:git", str(exc), EXIT_REFUSED) from exc
-    return _check_intent(
-        {
-            "ref": f"refs/heads/{packets[0].branch}",
-            "parent": parent,
-            "tree": tree,
-            "candidate": candidate,
-            "op": op,
-            "carrier": carrier,
-            "plan": plan,
-            "paths": sorted({rel for packet in packets for rel in packet.paths}),
-            "direction": dict(direction) if direction is not None else None,
-        }
-    )
+    body: dict[str, Any] = {
+        "ref": f"refs/heads/{packets[0].branch}",
+        "parent": parent,
+        "tree": tree,
+        "candidate": candidate,
+        "op": op,
+        "carrier": carrier,
+        "plan": plan,
+        "paths": sorted({rel for packet in packets for rel in packet.paths}),
+        "direction": dict(direction) if direction is not None else None,
+    }
+    if required_reviews is not None:
+        body["required_reviews"] = list(required_reviews)
+    if review_sessions is not None:
+        body["review_sessions"] = list(review_sessions)
+    return _check_intent(body)
 
 
 def commit_land(
@@ -916,6 +983,97 @@ def _park(
     return {"state": "parked", "commit": commit}
 
 
+def _land_commits(r: rp.Repo, intent: Mapping[str, Any], commit: str) -> list[str]:
+    """The commits of the land on the first-parent line from P to C, oldest first."""
+    proc = _git(
+        r,
+        "rev-list",
+        "--first-parent",
+        "--reverse",
+        f"{intent['parent']}..{commit}",
+    )
+    return proc.stdout.decode("utf-8").split() if proc.returncode == 0 else []
+
+
+def _land_records(
+    r: rp.Repo, intent: Mapping[str, Any], commits: Sequence[str]
+) -> list[dict[str, Any]] | None:
+    """The op record that published each of ``commits``; None when one has not exactly one.
+
+    The ``published`` ``started`` entry names the authority and the commit; the reflog has
+    proved the move, so a record that stopped before its ``done`` entry counts.
+    """
+    found: dict[str, list[dict[str, Any]]] = {sha: [] for sha in commits}
+    for path in sorted((r.store / "ops" / str(intent["plan"])).rglob("op.json")):
+        try:
+            record = json.loads(rp._read_text(path) or "")
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or record.get("schema") != cb.OP_SCHEMA:
+            continue
+        named = str(cb._record_identity(record).get("op")).split("/", 1)[0]
+        moved = cb._entry_evidence(cb._journal_entry(record, "published", "started"))
+        if named == intent["op"] and moved.get("ref_new") in found:
+            found[str(moved["ref_new"])].append(cast(dict[str, Any], record))
+    if not commits or any(len(items) != 1 for items in found.values()):
+        return None
+    return [found[sha][0] for sha in commits]
+
+
+def _standing_uid(records: Sequence[Mapping[str, Any]] | None) -> str | None:
+    """The standing grant that each record names; None when the land is not a standing one.
+
+    Two different grants read as the first one: ``_standing_covers`` then fails.
+    """
+    uids = [
+        cb._entry_evidence(cb._journal_entry(item, "published", "started")).get(
+            "standing"
+        )
+        for item in records or []
+    ]
+    if not uids or not all(isinstance(uid, str) for uid in uids):
+        return None
+    return str(uids[0])
+
+
+def _standing_covers(
+    r: rp.Repo,
+    intent: Mapping[str, Any],
+    commits: Sequence[str],
+    records: Sequence[Mapping[str, Any]],
+    uid: str,
+) -> bool:
+    """Whether the standing grant ``uid`` was consumed by this op for each commit.
+
+    The grant must be valid and live at the publication; a later revocation does not
+    change a land that it covered.
+    """
+    reader = cb._AuthorityReader(r)
+    store = reader.store()
+    plan = str(intent["plan"])
+    grant = store.grants.get(uid) if store is not None else None
+    used: Any = grant.get("consumed") if grant is not None else None
+    for key in (plan, GRANT_ACT):
+        used = used.get(key) if isinstance(used, dict) else None
+    if not isinstance(used, dict) or used.get("op_id") != intent["op"]:
+        return False
+    previous = str(intent["parent"])
+    for sha, record in zip(commits, records, strict=True):
+        started = cb._journal_entry(record, "published", "started")
+        moved = cb._entry_evidence(started)
+        identity = cb._record_identity(record)
+        if (
+            started is None
+            or (moved.get("standing"), moved.get("ref")) != (uid, intent["ref"])
+            or (moved.get("ref_old"), moved.get("candidate")) != (previous, sha)
+            or (identity.get("act"), identity.get("plan")) != (GRANT_ACT, plan)
+            or not reader.standing(uid, GRANT_ACT, started)
+        ):
+            return False
+        previous = sha
+    return True
+
+
 def _claim_spent(r: rp.Repo, intent: Mapping[str, Any]) -> bool:
     """Whether the typed direction of the land has one claim and it is spent."""
     uid = str(cast(dict[str, Any], intent["direction"])["uid"])
@@ -947,7 +1105,7 @@ def _land_checks(
 ) -> tuple[dict[str, str], str | None]:
     """The four audit checks that J runs; the first failed check name or None.
 
-    ``spent`` answers for the authority: the typed direction.
+    ``spent`` answers for the authority: the typed direction or the standing grant.
     """
     checks: dict[str, str] = {}
     ref = str(intent["ref"])
@@ -992,13 +1150,330 @@ def _sealed_covers(r: rp.Repo, plan: str, commit: str) -> bool:
     )
 
 
+def _json_file(path: Path) -> dict[str, Any] | None:
+    """The JSON object of ``path``; None when it is missing, unreadable or not an object."""
+    text = rp._read_text(path)
+    if text is None:
+        return None
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return None
+    return cast(dict[str, Any], body) if isinstance(body, dict) else None
+
+
+def _record_rel(intent: Mapping[str, Any]) -> str:
+    """The repository path of the session result record of the plan of ``intent``."""
+    return f"{PLANS_DIR}/{intent['plan']}/{RECORD_NAME}"
+
+
+def _record_blob(r: rp.Repo, intent: Mapping[str, Any], commit: str) -> bytes | None:
+    """The record blob of ``commit``; None on the old route (C holds no record)."""
+    proc = _git(r, "cat-file", "blob", f"{commit}:{_record_rel(intent)}")
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _commit_tree(r: rp.Repo, commit: str) -> str:
+    """The tree of ``commit``; ``""`` when git cannot name it."""
+    proc = _git(r, "rev-parse", "--verify", "-q", f"{commit}^{{tree}}")
+    return proc.stdout.decode("utf-8").strip() if proc.returncode == 0 else ""
+
+
+def _bound(
+    r: rp.Repo, body: Mapping[str, Any], intent: Mapping[str, Any], commit: str
+) -> bool:
+    """R1-F5: ``body`` names the P of ``intent`` and the tree of C (strict intents only).
+
+    An intent without ``review_sessions`` was written before R1-F5; its artifacts carry
+    no binding, so the old rule holds for it.
+    """
+    if "review_sessions" not in intent:
+        return True
+    tree = _commit_tree(r, commit)
+    return (
+        bool(tree)
+        and body.get("parent") == intent["parent"]
+        and body.get("tree") == tree
+    )
+
+
+def _proof_terminal(
+    r: rp.Repo, run: str, intent: Mapping[str, Any], commit: str
+) -> str | None:
+    """Proof 1: the terminal state from the blobs of C; None when it is not proved.
+
+    Record route (C holds the session result record): ``session_result.applied_record``
+    reads the record from the blob of C and checks its structure, location and derived
+    part; ``session_result.postconditions`` then proves the outcome of each operation in
+    the tracker files of C. The value is ``record:<n>``, n the count of operations. A
+    record with no operations is a valid terminal state (``record:0``): the session
+    changed no tracker, and the record says so. An absent or wrong outcome gives None,
+    which ``finish`` parks as ``audit_failed:terminal_state``.
+
+    Old route: ``applied.json`` of the run store names the applied request ids
+    (``applied:<n>``). For an intent with ``review_sessions`` the file must also name P
+    and the tree of C; its route ``none`` (no request applied) gives ``applied:0``.
+    """
+    from tools import session_result as sr  # noqa: PLC0415 - proof 1 only
+
+    if _record_blob(r, intent, commit) is not None:
+        try:
+            record, _digest = sr.applied_record(r.main, commit, _record_rel(intent))
+            count = sr.postconditions(record, sr.commit_reader(r.main, commit))
+        except (sr.RecordBad, sr.StateProblem, OSError):
+            return None
+        return f"record:{count}"
+    applied = _json_file(r.common / LEDGER_FOLDER / run / APPLIED_NAME)
+    if applied is None or applied.get("schema") != APPLIED_SCHEMA:
+        return None
+    if applied.get("run") != run or not _bound(r, applied, intent, commit):
+        return None
+    ids = applied.get("ids")
+    if not isinstance(ids, list) or not all(
+        isinstance(item, str) and item for item in cast(list[Any], ids)
+    ):
+        return None
+    if "review_sessions" in intent and applied.get("route") == "none":
+        return "applied:0" if not ids else None
+    if not ids:
+        return None
+    return f"applied:{len(cast(list[Any], ids))}"
+
+
+def _review_events(path: Path) -> list[dict[str, Any]] | None:
+    """The JSON events of ``events.jsonl``; None when the file is missing or bad."""
+    text = rp._read_text(path)
+    if text is None:
+        return None
+    events: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        events.append(cast(dict[str, Any], event))
+    return events
+
+
+def _live_review(
+    events: Sequence[Mapping[str, Any]], kind: str
+) -> dict[str, Any] | None:
+    """The last review event of ``kind`` that no later void event of that kind cancels."""
+    live: list[dict[str, Any]] = []
+    for event in events:
+        if event.get("kind") != kind:
+            continue
+        if event.get("event") == "review":
+            live.append(dict(event))
+        elif event.get("event") == "void":
+            voided = event.get("voided")
+            live = [item for item in live if item.get("key") != voided]
+    return live[-1] if live else None
+
+
+def _session_events(
+    r: rp.Repo, kinds: Sequence[str], sessions: Sequence[str]
+) -> dict[str, dict[str, Any]] | None:
+    """R1-F5: the live review event of each kind, read from the sources of the commit.
+
+    The commit stage reads the recorded reviews of the session, then of its reconciler,
+    and keeps the first review of each kind (``result_snapshot.recorded_reviews``). This
+    reads the same sources in the same order with the same reader, so a void that
+    cancels a review there cancels it here. Each review is then matched to its event
+    (kind, record time and key) to read the verdict. None when a source cannot be read.
+    """
+    from tools import result_snapshot as rs  # noqa: PLC0415 - proof 2 only
+
+    try:
+        reviews: dict[str, Any] = {}
+        for session in sessions:
+            for kind, review in rs._session_reviews(r.common, session).items():
+                reviews.setdefault(kind, review)
+        found: dict[str, dict[str, Any]] = {}
+        for kind in kinds:
+            review = reviews.get(kind)
+            if review is None:
+                continue
+            for event in rs._read_events(r.common, review.run):
+                if (
+                    event.get("event") == "review"
+                    and event.get("kind") == kind
+                    and event.get("recorded") == review.recorded
+                    and event.get("key") == review.key
+                ):
+                    found[kind] = event
+    except (rs.SnapshotRefusal, OSError):
+        return None
+    return found
+
+
+def _proof_verdicts(
+    r: rp.Repo,
+    run: str,
+    required: Sequence[str],
+    sessions: Sequence[str] | None = None,
+) -> dict[str, str] | None:
+    """Proof 2: each required review is recorded and approved, its file has the hash.
+
+    The worker review is always required. With ``sessions`` (the intent's
+    ``review_sessions``, R1-F5) the reviews come from those sessions, as the commit
+    stage read them, so a review carried across a reconcile is found; without them,
+    from the events of ``run``. Returns ``{kind: sha256}`` or None.
+    """
+    kinds = list(dict.fromkeys([WORKER_KIND, *required]))
+    if WORKER_KIND not in required:
+        return None
+    if sessions is not None:
+        live = _session_events(r, kinds, sessions)
+        if live is None:
+            return None
+    else:
+        events = _review_events(r.common / LEDGER_FOLDER / run / EVENTS_NAME)
+        if events is None:
+            return None
+        live = {
+            kind: event
+            for kind in kinds
+            if (event := _live_review(events, kind)) is not None
+        }
+    found: dict[str, str] = {}
+    for kind in kinds:
+        event = live.get(kind)
+        verdict = event.get("verdict") if event is not None else None
+        if not isinstance(verdict, dict):
+            return None
+        body = cast(dict[str, Any], verdict)
+        path, digest = body.get("path"), body.get("sha256")
+        if not isinstance(path, str) or not isinstance(digest, str):
+            return None
+        data = rp._read_bytes(Path(path))
+        if data is None or hashlib.sha256(data).hexdigest() != digest:
+            return None
+        if body.get("verdict") != "approved":
+            return None
+        found[kind] = digest
+    return found
+
+
+def _proof_validator(
+    r: rp.Repo, run: str, intent: Mapping[str, Any], commit: str
+) -> str | None:
+    """Proof 3: ``validators.json`` has a pass gate result and the check exits 0.
+
+    Record route: ``session_result.py check --applied --commit C`` (R1-F6), which reads
+    the record and the tracker files from the blobs of C and proves each outcome, with
+    no precondition. Old route: ``lanes.py ownership-check`` on the task of the plan.
+    For an intent with ``review_sessions`` (R1-F5) the file must name P and the tree of
+    C, and its gate must hold the ``gated_ok`` check of the commit stage.
+    """
+    body = _json_file(r.common / LEDGER_FOLDER / run / VALIDATORS_NAME)
+    if (
+        body is None
+        or body.get("schema") != VALIDATORS_SCHEMA
+        or body.get("run") != run
+        or not _bound(r, body, intent, commit)
+    ):
+        return None
+    gate = body.get("gate")
+    if not isinstance(gate, dict) or cast(dict[str, Any], gate).get("result") != "pass":
+        return None
+    if "review_sessions" in intent:
+        check = cast(dict[str, Any], gate).get("check")
+        if (
+            not isinstance(check, dict)
+            or cast(dict[str, Any], check).get("result") != "gated_ok"
+        ):
+            return None
+    task = f"{PLANS_DIR}/{intent['plan']}/task.md"
+    if _record_blob(r, intent, commit) is not None:
+        argv = [
+            sys.executable,
+            str(TOOLS / "session_result.py"),
+            "check",
+            "--record",
+            _record_rel(intent),
+            "--task",
+            task,
+            "--applied",
+            "--commit",
+            commit,
+            "--store",
+            str(r.common / LEDGER_FOLDER),
+        ]
+    else:
+        argv = [
+            sys.executable,
+            str(TOOLS / "lanes.py"),
+            "ownership-check",
+            "--task",
+            task,
+        ]
+    code, _out = _invoke(argv, r.main)
+    return "pass" if code == 0 else None
+
+
+def _proof_landing(r: rp.Repo, intent: Mapping[str, Any], commit: str) -> str | None:
+    """Proof 4: the reflog holds exactly one ``P -> C`` move, or the op chain ends at C."""
+    entries = _reflog_entries(r, _branch(str(intent["ref"])))
+    if entries is None:
+        return None
+    parent = str(intent["parent"])
+    direct = [
+        (old, new) for old, new, _msg in entries if (old, new) == (parent, commit)
+    ]
+    if len(direct) == 1:
+        return f"{parent}->{commit}"
+    if direct:
+        return None
+    mark = re.compile(rf"commit_batch: {re.escape(str(intent['op']))}{OP_SUFFIX}")
+    chain = _chain(
+        [(old, new) for old, new, msg in entries if mark.fullmatch(msg)], parent
+    )
+    if chain and chain[-1] == commit:
+        return f"{parent}->{commit}"
+    return None
+
+
+def _proofs(
+    r: rp.Repo,
+    run: str,
+    intent: Mapping[str, Any],
+    commit: str,
+    required: Sequence[str],
+) -> tuple[dict[str, Any], str | None]:
+    """The four final audit proofs in order; ``(proofs, first failed name or None)``."""
+    proofs: dict[str, Any] = {}
+    steps: tuple[tuple[str, Callable[[], Any]], ...] = (
+        ("terminal_state", lambda: _proof_terminal(r, run, intent, commit)),
+        (
+            "verdicts",
+            lambda: _proof_verdicts(
+                r, run, required, cast(list[str] | None, intent.get("review_sessions"))
+            ),
+        ),
+        ("validator", lambda: _proof_validator(r, run, intent, commit)),
+        ("landing_commit", lambda: _proof_landing(r, intent, commit)),
+    )
+    for name, compute in steps:
+        value = compute()
+        if value is None:
+            return proofs, name
+        proofs[name] = value
+    return proofs, None
+
+
 def finish(repo: Path | str, run: str) -> dict[str, Any]:
     """State 6: the records, the audit of the carrier, then ``closed`` and the slot release.
 
     A step that the journal holds is not repeated: after ``audit_done`` only ``closed`` is
     missing. A grant audit that refuses as ``expired`` passed before the stop when the
-    sealed receipt of the plan holds this commit. A failed audit parks (the ref stays).
-    An audit that cannot run (``legacy``) is
+    sealed receipt of the plan holds this commit. A land whose op records name the standing
+    commit grant has no plan receipt, so J checks it: ancestor, tree, consumption and paths.
+    A failed audit parks (the ref stays). An audit that cannot run (``legacy``) is
     ``audit_unsupported``: STOP with state 4, the slot kept, no park.
 
     Raises:
@@ -1028,7 +1503,14 @@ def finish(repo: Path | str, run: str) -> dict[str, Any]:
         )
     if "audit_done" in steps:
         return _close(r, run, session, op, commit)
+    commits: list[str] = []
+    records: list[dict[str, Any]] = []
+    uid: str | None = None
     if intent["carrier"] == "grant":
+        commits = _land_commits(r, intent, commit)
+        records = _land_records(r, intent, commits) or []
+        uid = _standing_uid(records)
+    if intent["carrier"] == "grant" and uid is None:
         audit: dict[str, Any] = {"carrier": "grant"}
         for flag, name in (("--produce", "produce"), ("--seal", "seal")):
             code, out = _invoke(
@@ -1057,14 +1539,24 @@ def finish(repo: Path | str, run: str) -> dict[str, Any]:
             audit[name] = "ok"
     else:
         audit = {"carrier": intent["carrier"]}
+        if uid is not None:
+            audit["authority"] = f"standing:{uid}"
 
         def spent() -> bool:
-            return _claim_spent(r, intent)
+            if uid is None:
+                return _claim_spent(r, intent)
+            return _standing_covers(r, intent, commits, records, uid)
 
         checks, failed = _land_checks(r, lines, intent, commit, spent)
         if failed is not None:
             return _park(r, run, session, op, commit, f"audit_failed:{failed}")
         audit["checks"] = checks
+    required = intent.get("required_reviews")
+    if required is not None:
+        proofs, missing = _proofs(r, run, intent, commit, cast(list[str], required))
+        if missing is not None:
+            return _park(r, run, session, op, commit, f"audit_failed:{missing}")
+        audit["proofs"] = proofs
     append(r.main, run, session, op, "audit_done", audit)
     return _close(r, run, session, op, commit)
 
@@ -1405,6 +1897,143 @@ def _recover(r: rp.Repo, run: str) -> str:
     return str(finish(r.main, run)["state"])
 
 
+def _capture_fail(reason: str, detail: str = "") -> JournalRefusal:
+    """The refusal ``capture_failed:<reason>`` (exit 1); the clone stays."""
+    return JournalRefusal(f"capture_failed:{reason}", detail, EXIT_REFUSED)
+
+
+def _git_in(folder: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Run git in ``folder`` without inherited ``GIT_*`` values; no check."""
+    return subprocess.run(  # noqa: S603 - fixed argv
+        ["git", *args],
+        cwd=folder,
+        env=rp._git_env(None),
+        capture_output=True,
+        check=False,
+    )
+
+
+def _capture_clone(r: rp.Repo, run: str) -> tuple[Path, str]:
+    """``(clone folder, base sha)`` of the result ledger of ``run``.
+
+    Raises:
+        JournalRefusal: ``capture_failed:ledger`` or ``capture_failed:clone`` (exit 1).
+    """
+    ledger = _json_file(r.common / LEDGER_FOLDER / f"{run}.json")
+    if ledger is None or ledger.get("run") != run:
+        raise _capture_fail("ledger", run)
+    clone, base = ledger.get("clone"), ledger.get("base")
+    if not isinstance(clone, str) or not isinstance(base, str):
+        raise _capture_fail("ledger", "clone or base")
+    if SHA_RE.fullmatch(base) is None:
+        raise _capture_fail("ledger", "base")
+    folder = Path(clone)
+    if not folder.is_dir():
+        raise _capture_fail("clone", clone)
+    return folder, base
+
+
+def _copy_tree(source: Path, target: Path, reason: str) -> None:
+    """Copy the regular files under ``source`` to ``target``; a link is refused.
+
+    Raises:
+        JournalRefusal: ``capture_failed:<reason>`` (exit 1) on an unreadable source.
+    """
+    try:
+        for item in sorted(source.rglob("*")):
+            if item.is_symlink():
+                raise _capture_fail(reason, f"{item} is a link")
+            if item.is_file():
+                destination = target / item.relative_to(source)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(item.read_bytes())
+    except OSError as exc:
+        raise _capture_fail(reason, str(exc)) from exc
+
+
+def capture(
+    repo: Path | str, run: str, receipts: Path | str | None = None
+) -> dict[str, str]:
+    """Write ``<common>/{{PROJECT_NAME}}-results/<run>/capture/`` from the clone of ``run``.
+
+    The folder holds ``diff.patch`` (the clone against its base), ``product.bundle`` (the
+    commits after the base), ``untracked/<path>`` (the untracked files that the ignore
+    rules keep), ``receipts/<name>`` (a copy of ``receipts``) and ``manifest.json``
+    (``capture-manifest/1``: the sha256 of every other file). A second run replaces the
+    folder, so a capture repeated after a crash is the same capture.
+
+    Raises:
+        JournalRefusal: ``capture_failed:<reason>`` (exit 1): ``ledger``, ``clone``,
+            ``diff``, ``bundle``, ``untracked``, ``receipts``, ``manifest``.
+    """
+    _check_run(run)
+    r = _repo(repo)
+    clone, base = _capture_clone(r, run)
+    folder = r.common / LEDGER_FOLDER / run / CAPTURE_FOLDER
+    try:
+        if folder.exists():
+            shutil.rmtree(folder)
+        folder.mkdir(parents=True)
+    except OSError as exc:
+        raise _capture_fail("manifest", str(exc)) from exc
+    diff = _git_in(clone, "diff", "--binary", base)
+    if diff.returncode != 0:
+        raise _capture_fail(
+            "diff", diff.stderr.decode("utf-8", errors="replace")[-300:]
+        )
+    try:
+        (folder / "diff.patch").write_bytes(diff.stdout)
+    except OSError as exc:
+        raise _capture_fail("diff", str(exc)) from exc
+    count = _git_in(clone, "rev-list", "--count", f"{base}..HEAD")
+    after = count.returncode == 0 and count.stdout.decode("utf-8").strip() != "0"
+    bundle_args = ["HEAD", f"^{base}"] if after else ["HEAD"]
+    bundle = _git_in(
+        clone, "bundle", "create", str(folder / "product.bundle"), *bundle_args
+    )
+    if bundle.returncode != 0:
+        raise _capture_fail(
+            "bundle", bundle.stderr.decode("utf-8", errors="replace")[-300:]
+        )
+    listed = _git_in(clone, "ls-files", "--others", "--exclude-standard", "-z")
+    if listed.returncode != 0:
+        raise _capture_fail("untracked", "ls-files")
+    try:
+        for raw in listed.stdout.decode("utf-8").split("\0"):
+            if not raw:
+                continue
+            source = clone / raw
+            if source.is_symlink() or not source.is_file():
+                continue
+            destination = folder / "untracked" / raw
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.read_bytes())
+    except (OSError, UnicodeDecodeError) as exc:
+        raise _capture_fail("untracked", str(exc)) from exc
+    if receipts is not None:
+        source_dir = Path(receipts)
+        if not source_dir.is_dir():
+            raise _capture_fail("receipts", f"{source_dir} is not a folder")
+        _copy_tree(source_dir, folder / "receipts", "receipts")
+    try:
+        files = {
+            item.relative_to(folder).as_posix(): hashlib.sha256(
+                item.read_bytes()
+            ).hexdigest()
+            for item in sorted(folder.rglob("*"))
+            if item.is_file()
+        }
+        manifest = {"schema": CAPTURE_SCHEMA, "files": files}
+        (folder / CAPTURE_MANIFEST).write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    except OSError as exc:
+        raise _capture_fail("manifest", str(exc)) from exc
+    return {"folder": folder.as_posix(), "files": str(len(files))}
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1427,6 +2056,13 @@ def _parser() -> argparse.ArgumentParser:
     stop = sub.add_parser("stop", help="write STOP for a run (a human-held stop)")
     stop.add_argument("--run", required=True)
     stop.add_argument("--reason", required=True)
+    cap = sub.add_parser(
+        "capture",
+        help="collect the product and receipts of a run's clone before its removal",
+        allow_abbrev=False,
+    )
+    cap.add_argument("--run", required=True)
+    cap.add_argument("--receipts", default=None, help="a folder of receipts to copy")
     clear = sub.add_parser("clear-stop", help="remove STOP on a typed human ruling")
     clear.add_argument("--run", required=True)
     clear.add_argument("--session", required=True)
@@ -1503,6 +2139,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.verb == "recover":
             print(f"land_journal_recovered {run} {recover(args.repo, run)}")
             return EXIT_OK
+        if args.verb == "capture":
+            done = capture(args.repo, run, args.receipts)
+            print(f"capture_ok {run} {done['files']}")
+            return EXIT_OK
         if args.verb == "stop":
             reason = str(args.reason)
             if (
@@ -1525,7 +2165,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _clear_stop(args.repo, run, str(args.session), str(args.message_uuid))
     except JournalRefusal as exc:
         bad = exc.reason.startswith(
-            ("journal_bad", "land_journal_bad", "land_blocked", "crash_state")
+            (
+                "journal_bad",
+                "land_journal_bad",
+                "land_blocked",
+                "crash_state",
+                "capture_failed",
+            )
         )
         print(exc.reason if bad else f"land_journal_refused:{exc.reason}")
         if exc.detail:

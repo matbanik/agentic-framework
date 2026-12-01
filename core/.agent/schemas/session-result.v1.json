@@ -1,0 +1,315 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "session-result/1",
+  "title": "Session result record",
+  "description": "The one record a worker writes in place of edits to the nine shared files (MEU-957, design section 9.5). tools/session_result.py checks it (C1), fills the derived part from the store after the worker review, and applies it on the candidate of the replay land. The derived part is null in an authored record. In a pattern, (?!\\n) after $ refuses a last newline, which $ of Python lets through.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "session",
+    "plan",
+    "base",
+    "operations",
+    "dependency_intents",
+    "metrics",
+    "derived"
+  ],
+  "properties": {
+    "schema": { "const": "session-result/1" },
+    "session": { "$ref": "#/$defs/session" },
+    "plan": { "$ref": "#/$defs/plan" },
+    "base": { "$ref": "#/$defs/oid" },
+    "operations": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/operation" }
+    },
+    "dependency_intents": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/intent" }
+    },
+    "metrics": { "$ref": "#/$defs/metrics" },
+    "derived": {
+      "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/derived" }]
+    }
+  },
+  "$defs": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$(?!\\n)"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$(?!\\n)"
+    },
+    "session": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$(?!\\n)"
+    },
+    "plan": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9-]*$(?!\\n)"
+    },
+    "oid": { "type": "string", "pattern": "^[0-9a-f]{40}$(?!\\n)" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$(?!\\n)" },
+    "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$(?!\\n)" },
+    "meu": { "type": "string", "pattern": "^MEU-[0-9]+$(?!\\n)" },
+    "ki": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$(?!\\n)"
+    },
+    "grouping": {
+      "description": "A file under .agent/context/grouping/; no other file takes a grouping operation.",
+      "type": "string",
+      "pattern": "^\\.agent/context/grouping/[A-Za-z0-9][A-Za-z0-9._-]*\\.md$(?!\\n)"
+    },
+    "proof": {
+      "description": "A repository path or a test id: no space, no backslash, no leading slash.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "pattern": "^[^\\s\\\\/\\u0000-\\u001f\\u007f][^\\s\\\\\\u0000-\\u001f\\u007f]*$(?!\\n)"
+    },
+    "operation": {
+      "type": "object",
+      "required": ["id", "kind"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": {
+          "enum": [
+            "meu-status",
+            "build-plan-mark",
+            "tracker-row",
+            "next-marker",
+            "grouping-cursor",
+            "ki-add",
+            "ki-close"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "meu-status" } } },
+          "then": { "$ref": "#/$defs/op-meu-status" }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "build-plan-mark" } } },
+          "then": { "$ref": "#/$defs/op-build-plan-mark" }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "tracker-row" } } },
+          "then": { "$ref": "#/$defs/op-tracker-row" }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "next-marker" } } },
+          "then": { "$ref": "#/$defs/op-grouping-session" }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "grouping-cursor" } } },
+          "then": { "$ref": "#/$defs/op-grouping-session" }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "ki-add" } } },
+          "then": { "$ref": "#/$defs/op-ki-add" }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "ki-close" } } },
+          "then": { "$ref": "#/$defs/op-ki-close" }
+        }
+      ]
+    },
+    "op-meu-status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "meu", "status"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "const": "meu-status" },
+        "meu": { "$ref": "#/$defs/meu" },
+        "status": {
+          "enum": [
+            "pending",
+            "deferred",
+            "in_progress",
+            "ready_for_review",
+            "changes_required",
+            "approved",
+            "closed"
+          ]
+        },
+        "reason": { "$ref": "#/$defs/text" }
+      }
+    },
+    "op-build-plan-mark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "meu", "mark"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "const": "build-plan-mark" },
+        "meu": { "$ref": "#/$defs/meu" },
+        "mark": { "enum": ["⬜", "⏸", "🔵", "🟡", "🔴", "✅", "🚫"] }
+      }
+    },
+    "op-tracker-row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "grouping", "session", "status", "plan"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "const": "tracker-row" },
+        "grouping": { "$ref": "#/$defs/grouping" },
+        "session": { "$ref": "#/$defs/session" },
+        "status": { "const": "done" },
+        "plan": { "$ref": "#/$defs/plan" }
+      }
+    },
+    "op-grouping-session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "grouping", "session"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "enum": ["next-marker", "grouping-cursor"] },
+        "grouping": { "$ref": "#/$defs/grouping" },
+        "session": { "$ref": "#/$defs/session" }
+      }
+    },
+    "op-ki-add": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "ki", "title", "severity", "component"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "const": "ki-add" },
+        "ki": { "$ref": "#/$defs/ki" },
+        "title": { "$ref": "#/$defs/text" },
+        "severity": { "enum": ["critical", "high", "medium", "low"] },
+        "component": {
+          "enum": ["core", "infrastructure", "api", "ui", "mcp-server"]
+        },
+        "status": {
+          "enum": [
+            "candidate",
+            "dismissed",
+            "in_progress",
+            "mitigated",
+            "open",
+            "resolved",
+            "workaround"
+          ]
+        },
+        "discovered": { "$ref": "#/$defs/date" },
+        "root_cause": { "$ref": "#/$defs/text" },
+        "blast_radius": { "$ref": "#/$defs/text" }
+      }
+    },
+    "op-ki-close": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "ki", "text", "proof"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "const": "ki-close" },
+        "ki": { "$ref": "#/$defs/ki" },
+        "text": { "$ref": "#/$defs/text" },
+        "proof": { "$ref": "#/$defs/proof" }
+      }
+    },
+    "intent": {
+      "description": "The intent form of 958-a: one form for each reason.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "lock", "package", "reason", "spec", "note"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "lock": { "enum": ["uv", "ui", "mcp-server"] },
+        "package": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 214,
+          "pattern": "^(@[a-z0-9][a-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*$(?!\\n)"
+        },
+        "reason": { "enum": ["upgrade", "exclusion", "override", "security"] },
+        "spec": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[^\\s\"'\\u0000-\\u001f\\u007f]+$(?!\\n)",
+          "not": { "pattern": "://" }
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$(?!\\n)"
+        }
+      }
+    },
+    "metrics": {
+      "description": "The cells of the metrics row that fill renders (docs/execution/metrics.md). An empty object gives no row.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meus": { "$ref": "#/$defs/text" },
+        "tool_calls": { "$ref": "#/$defs/text" },
+        "time_to_first_green": { "$ref": "#/$defs/text" },
+        "tests_added": { "$ref": "#/$defs/text" },
+        "codex_findings": { "$ref": "#/$defs/text" },
+        "handoff_score": { "$ref": "#/$defs/text" },
+        "rule_adherence": { "$ref": "#/$defs/text" },
+        "prompt_to_commit": { "$ref": "#/$defs/text" },
+        "notes": { "$ref": "#/$defs/text" }
+      }
+    },
+    "derived": {
+      "description": "Written by session_result.py fill from the store; never authored.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "completion_date",
+        "worker_rounds",
+        "worker_verdict",
+        "metrics_row",
+        "hashes"
+      ],
+      "properties": {
+        "completion_date": { "$ref": "#/$defs/date" },
+        "worker_rounds": { "type": "integer", "minimum": 1 },
+        "worker_verdict": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "sha256"],
+          "properties": {
+            "path": { "$ref": "#/$defs/text" },
+            "sha256": { "$ref": "#/$defs/sha256" }
+          }
+        },
+        "metrics_row": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/text" }]
+        },
+        "hashes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["authored", "verdict"],
+          "properties": {
+            "authored": { "$ref": "#/$defs/sha256" },
+            "verdict": { "$ref": "#/$defs/sha256" }
+          }
+        }
+      }
+    }
+  }
+}
