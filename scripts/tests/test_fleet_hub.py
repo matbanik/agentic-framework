@@ -17,7 +17,6 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-import fleet_harness  # noqa: E402
 from fleet_harness import FLEET_PY, Hub, fleet, new_envelope, run_cli, wait_until  # noqa: E402
 
 # Built by concatenation so the repo holds no value that looks like a secret.

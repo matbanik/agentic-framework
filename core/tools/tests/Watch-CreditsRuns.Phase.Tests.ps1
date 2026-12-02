@@ -18,6 +18,7 @@ BeforeAll {
     $script:Module = Join-Path $script:Skill 'CreditsRun.psm1'
     $script:StateTool = Join-Path $script:Repo 'tools/credits_state.py'
     $script:Root = "{{RECEIPTS_DIR}}/credits-watch-phase-tests/$([guid]::NewGuid().ToString('N'))"
+    if ($script:Root.StartsWith('{{')) { $script:Root = Join-Path ([IO.Path]::GetTempPath()) ($script:Root.Substring($script:Root.IndexOf('}}') + 2).TrimStart('/','\')) }
     $script:Out = "$script:Root/dispatch"
     New-Item -ItemType Directory -Force -Path $script:Out | Out-Null
     $script:EffectLog = "$script:Root/effects.jsonl"

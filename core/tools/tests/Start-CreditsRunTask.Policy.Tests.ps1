@@ -10,6 +10,7 @@ BeforeAll {
     $script:Repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
     $script:Caller = Join-Path $script:Repo '.agent/skills/claude-credits/Start-CreditsRunTask.ps1'
     $script:Root = "{{RECEIPTS_DIR}}/credits-startpolicy-tests/$([guid]::NewGuid().ToString('N'))"
+    if ($script:Root.StartsWith('{{')) { $script:Root = Join-Path ([IO.Path]::GetTempPath()) ($script:Root.Substring($script:Root.IndexOf('}}') + 2).TrimStart('/','\')) }
     New-Item -ItemType Directory -Force -Path $script:Root | Out-Null
     $script:Db = "$script:Root/state.db"
     $script:SavedConfig = $env:CREDITS_CONFIG

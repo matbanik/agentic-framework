@@ -48,18 +48,18 @@ import sys
 
 sys.dont_write_bytecode = True
 
-import argparse
-import json
-import os
-import shlex
-import shutil
-import subprocess
-import tempfile
-import time
-from pathlib import Path
+import argparse  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import shlex  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+from pathlib import Path  # noqa: E402
 
-import kit
-from kit import KIT_DIR, Config, ConfigError
+import kit  # noqa: E402
+from kit import KIT_DIR, Config, ConfigError  # noqa: E402
 
 DEFAULT_CASES = ["T1", "T2", "T6c", "T7", "T9"]
 

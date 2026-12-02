@@ -10,10 +10,8 @@ First stdout line is OK:/REFUSE:/USAGE:/FAIL-CLOSED:. Exit 0/1/2/3.
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 

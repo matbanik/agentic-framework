@@ -10,17 +10,17 @@ import sys
 
 sys.dont_write_bytecode = True  # imports must not create __pycache__ inside the kit
 
-import argparse
-import hashlib
-import json
-import os
-import re
-import shutil
-import subprocess
-import time
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Callable
+import argparse  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import Any, Callable  # noqa: E402
 
 KIT_DIR = Path(__file__).resolve().parent
 

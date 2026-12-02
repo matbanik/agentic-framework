@@ -16,6 +16,7 @@ BeforeAll {
     $script:Credits = Join-Path $script:Repo '.agent/skills/claude-credits/Invoke-ClaudeCredits.ps1'
     $script:GetDispatch = Join-Path $script:Repo 'tools/Get-ClaudeDispatch.ps1'
     $script:Root = "{{RECEIPTS_DIR}}/credits-wrapper-tests/$([guid]::NewGuid().ToString('N'))"
+    if ($script:Root.StartsWith('{{')) { $script:Root = Join-Path ([IO.Path]::GetTempPath()) ($script:Root.Substring($script:Root.IndexOf('}}') + 2).TrimStart('/','\')) }
     $script:Out = "$script:Root/dispatch"
     $script:WorkDir = "$script:Root/work"
     New-Item -ItemType Directory -Force -Path $script:Out, $script:WorkDir | Out-Null

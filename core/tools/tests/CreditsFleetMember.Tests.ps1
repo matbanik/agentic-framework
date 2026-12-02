@@ -15,6 +15,7 @@ BeforeAll {
     $script:Module = Join-Path $script:Skill 'CreditsRun.psm1'
     $script:StateTool = Join-Path $script:Repo 'tools/credits_state.py'
     $script:Root = "{{RECEIPTS_DIR}}/credits-fleet-tests/$([guid]::NewGuid().ToString('N'))"
+    if ($script:Root.StartsWith('{{')) { $script:Root = Join-Path ([IO.Path]::GetTempPath()) ($script:Root.Substring($script:Root.IndexOf('}}') + 2).TrimStart('/','\')) }
     $script:Out = "$script:Root/dispatch"
     $script:Project = "$script:Root/project"
     $script:GateProject = "$script:Root/gate-project"

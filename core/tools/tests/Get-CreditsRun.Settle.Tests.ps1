@@ -10,6 +10,7 @@ BeforeAll {
     $script:GetRun = Join-Path $script:Repo '.agent/skills/claude-credits/Get-CreditsRun.ps1'
     $script:StateTool = Join-Path $script:Repo 'tools/credits_state.py'
     $script:Root = "{{RECEIPTS_DIR}}/credits-settle-tests/$([guid]::NewGuid().ToString('N'))"
+    if ($script:Root.StartsWith('{{')) { $script:Root = Join-Path ([IO.Path]::GetTempPath()) ($script:Root.Substring($script:Root.IndexOf('}}') + 2).TrimStart('/','\')) }
     New-Item -ItemType Directory -Force -Path $script:Root | Out-Null
     $script:EffectLog = "$script:Root/effects.jsonl"
     $script:Db = "$script:Root/state.db"

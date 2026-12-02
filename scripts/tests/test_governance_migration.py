@@ -16,9 +16,9 @@ from unittest.mock import patch, Mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-import refcheck
-import sanitize
-import placeholders
+import refcheck  # noqa: E402
+import sanitize  # noqa: E402
+import placeholders  # noqa: E402
 
 
 class PackagingTests(unittest.TestCase):

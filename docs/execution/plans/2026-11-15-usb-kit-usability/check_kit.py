@@ -740,7 +740,7 @@ def live_checks(name: str, mode: str, receive_text: str, inbox: Path, import_tex
         if os.name == "posix" and stat.S_IMODE(password_file.stat().st_mode) != 0o600:
             raise CheckError("the RustDesk password file is not mode 600")
         pw_sha = sha256_bytes(password_file.read_bytes())
-        report.append(f"rustdesk: id set, password file present")
+        report.append("rustdesk: id set, password file present")
     windows = record.get("os") == "windows"
     count_cmd = ("(Get-Content -LiteralPath (Join-Path $env:ProgramData 'ssh\\administrators_authorized_keys') "
                  "| Where-Object { $_.Trim() }).Count") if windows else "grep -c . ~/.ssh/authorized_keys"
@@ -912,7 +912,9 @@ def selftest() -> int:
         for rel in BACKUP_FILES:
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_text(f"orig {rel}\n", encoding="utf-8")
-        fake_diff = lambda a: b"diff --git a b\n"
+        def fake_diff(a):
+            return b"diff --git a b\n"
+
         expect("--backup copies the four files", lambda: backup(root, dest, fake_diff), True)
         results.append(("--backup wrote sha256.txt", (dest / "sha256.txt").is_file()))
         expect("--backup reruns on an unchanged tree", lambda: backup(root, dest, fake_diff), True)
@@ -965,7 +967,9 @@ def selftest() -> int:
         state = t / "state.json"
         receive_ok = f"{name} linux ok rustdesk_id=123456789 run_id={run1}\nreceived 1\n"
         imp = f"{name}: ok, delivery sent, ssh {name} -> u@h, full access\n"
-        ssh_ok = lambda n, c: (0, "3\n" if "authorized_keys" in c else "tool 1.0\n")
+        def ssh_ok(n, c):
+            return (0, "3\n" if "authorized_keys" in c else "tool 1.0\n")
+
         expect("live passes a fresh run", lambda: live_checks(name, "fresh", receive_ok, lin, imp, ssh_ok, pw, state), True)
         expect("live refuses a stale inbox record",
                lambda: live_checks(name, "fresh", receive_ok.replace(run1, run2), lin, imp, ssh_ok, pw, t / "s2.json"),
@@ -978,7 +982,9 @@ def selftest() -> int:
         (lin / "members" / f"{name}.json").write_text(json.dumps(rec2), encoding="utf-8")
         expect("live passes a rerun with a new run_id",
                lambda: live_checks(name, "rerun", receive_ok.replace(run1, run2), lin, imp, ssh_ok, pw, state), True)
-        ssh_more = lambda n, c: (0, "4\n" if "authorized_keys" in c else "tool 1.0\n")
+        def ssh_more(n, c):
+            return (0, "4\n" if "authorized_keys" in c else "tool 1.0\n")
+
         expect("live refuses a rerun that added a key line",
                lambda: live_checks(name, "rerun", receive_ok.replace(run1, run2), lin, imp, ssh_more, pw, state), False)
         expect("live refuses a missing tool",

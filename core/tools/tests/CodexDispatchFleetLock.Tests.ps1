@@ -9,6 +9,7 @@ BeforeAll {
     $script:Repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
     $script:Wrapper = Join-Path $script:Repo 'tools/Invoke-CodexDispatch.ps1'
     $script:Root = "{{RECEIPTS_DIR}}/codex-lock-tests/$([guid]::NewGuid().ToString('N'))"
+    if ($script:Root.StartsWith('{{')) { $script:Root = Join-Path ([IO.Path]::GetTempPath()) ($script:Root.Substring($script:Root.IndexOf('}}') + 2).TrimStart('/','\')) }
     $script:Bin = "$script:Root/bin"
     $script:Out = "$script:Root/dispatch"
     $script:RegistryHome = "$script:Root/registry-home"

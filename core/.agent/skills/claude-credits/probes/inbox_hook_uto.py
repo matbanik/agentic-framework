@@ -1,5 +1,7 @@
 
-import json, os, sys
+import json
+import os
+import sys
 from pathlib import Path
 inbox = Path(os.environ.get("PROBE_INBOX", ""))
 if not inbox.is_dir():

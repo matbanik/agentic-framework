@@ -37,6 +37,7 @@ BeforeAll {
     $script:ShippedConfig = Join-Path $script:Repo '.agent/credits/config.json'
     $script:StateTool = Join-Path $script:Repo 'tools/credits_state.py'
     $script:Root = "{{RECEIPTS_DIR}}/credits-ruling-tests/$([guid]::NewGuid().ToString('N'))"
+    if ($script:Root.StartsWith('{{')) { $script:Root = Join-Path ([IO.Path]::GetTempPath()) ($script:Root.Substring($script:Root.IndexOf('}}') + 2).TrimStart('/','\')) }
     $script:HomeDir = "$script:Root/home"
     $script:Out = "$script:Root/dispatch"
     New-Item -ItemType Directory -Force -Path $script:HomeDir, $script:Out | Out-Null

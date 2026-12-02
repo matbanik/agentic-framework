@@ -306,6 +306,12 @@ TOOL_CLASSES: dict[str, tuple[str, str]] = {
         "source-repo-only",
         "Source-repo drift helper cited by UPDATE-CHECKLIST.md's release steps.",
     ),
+    "tools/_fw_sync.py": (
+        "source-repo-only",
+        "Source-repo copy helper. UPDATE-CHECKLIST.md cites it for the maintainer "
+        "who copies the deep-research skill from its machine-global source; an "
+        "adopter copies the files named in that row instead.",
+    ),
     "tools/validate_codebase.py": (
         "adopter-supplied",
         "The adopter's MEU/phase validation gate. The framework fixes WHEN it runs "

@@ -50,6 +50,9 @@ Skip a full refresh for product-only work (UI, API, populated MEU registries, El
 
 - [ ] Confirm source paths below still exist (names drift — fix the list, don't invent).
 - [ ] Receipts go to `{{RECEIPTS_DIR}}/` (or your active `RECEIPTS_DIR`) with all-stream redirect.
+- [ ] The source repo's `_fw_*` tools read the package from `--pkg-root <folder>`. Pass it
+      when the package is not at the tools' default root (`--help` prints the default).
+      A missing folder exits 2 with `pkg_root_missing` and reads nothing.
 - [ ] You will **overwrite** `core/` content; package-root docs (`README.md`, `ADOPTION-*`,
       `UPDATE-CHECKLIST.md`, `scripts/`) are edited by hand — do not blindly wipe them.
 - [ ] After recopying any `*.ps1`, run `python scripts/tests/test_ps1_encoding.py`.
@@ -175,7 +178,7 @@ Re-validate seeds after copy: `load()` both SSOTs from `core/` must succeed.
 | `tools/Invoke-ClaudeDispatch.ps1` | `core/tools/Invoke-ClaudeDispatch.ps1` | **Hand-merge** (§Accepted divergences): the author-vendor variable is read with `GetEnvironmentVariable` |
 | `tools/Get-ClaudeDispatch.ps1` | `core/tools/Get-ClaudeDispatch.ps1` | Re-copy, then scrub project names |
 | _(package)_ | `core/.claude/settings.hooks.json` | Hook fragment: the stop gate, the inbox hook, the commit gate and the six `ask` rules. `scripts/instantiate.py` merges its hook entries and its `permissions` rules into the adopter's `.claude/settings.json`; `--verify` reports a missing one |
-| the credits tests (`test_credits_*.py`, `*Credits*.Tests.ps1`) | `core/tools/tests/` | Sibling imports (`from test_credits_... import`), not `tests.unit.` imports |
+| the credits tests (`test_credits_*.py`, `*Credits*.Tests.ps1`) | `core/tools/tests/` | Sibling imports (`from test_credits_... import`), not `tests.unit.` imports. **Hand-merge** the `*Credits*.Tests.ps1` suites: keep the receipts guard, the line after each `$script:Root` line that moves a root still starting with the receipts placeholder under the system temp folder. A plain re-copy drops it, and a package-mode run then makes a folder named after the placeholder token |
 
 ### Run parameters (required: `create-plan.md` Step 0 reads them)
 
@@ -539,6 +542,7 @@ rtk proxy uv run python tools/_fw_hashdiff.py --ledger *> {{RECEIPTS_DIR}}/fw-le
 | `.agent/docs/context-tool-decision-gate.md` | scrub | `eligible_tools` and the token-savings prose drop Serena (excluded MCP). |
 | `.agent/docs/human-decision-protocol.md` | scrub | The precedent-sweep table names a generic ADR directory, not the source's `docs/adrs/` + `docs/decisions/`. It drops the product's standards ids and memory examples. §2 keeps `{{PROJECT_NAME_TITLE}}` in the lead-in. §6 uses the framework's `--decision-source` / `--decision-issue` flags and `.agent/templates/HANDOFF-TEMPLATE.md`. The 2026-11-13 rewrite (Brief v2, the record in the stage log only) drops the old ladder of web-research search tools with its research-MCP name. The obviousness test, the M-list and the log schema are verbatim. |
 | `.agent/docs/testing-strategy.md` | authored | The source's `QA-PYRIGHT-SCOPE-GAP` warning is a live product known-issue investigation (names `tools/validate_codebase.py`, a source line number, this repo's `packages/` layout, and a domain type). Replaced by a portable TIP carrying the transferable lesson: make the gate and the pre-commit hook agree on which trees they type-check, and write the scope down. |
+| `.agent/docs/development-lifecycle.md` | authored | Adopter rewrite since the portability commits: Phase 2 runs through `/build-plan-authoring` with phases derived from the adopter's architecture, Phase 3 adds `/session-grouping`, and the diagram names the adopter gate argv and the configurable round caps. The source keeps the product's own phase files (RX7 D-2 A). |
 | `.agent/workflows/create-plan.md` | scrub | Context-tool inventory drops Serena (2 mentions). |
 | `.agent/workflows/execution-session.md` | scrub | Context-tool inventory drops Serena (1 mention). |
 | `.agent/workflows/execution-critical-review.md` | scrub | ┬ºElectron / GUI E2E evidence routing removed ΓÇö product-specific, and the e2e-testing skill is in MANIFEST ┬ºEXCLUDED. |
@@ -577,6 +581,12 @@ Re-run `--ledger` after every refresh and update this table when the count or ro
 ## Post-refresh smoke (adopter-shaped)
 
 - [ ] `uv run python tools/_fw_refcheck.py --all` (from **source repo**) → **0 unresolved** references
+- [ ] `ruff check .` from the package root → **0 findings**. Fix each finding by hand: no
+      file-wide ignore, and `# noqa: E402` only on an import that must follow a `sys.path` line.
+- [ ] **Installed-copy Pester run.** In an instantiated copy, set `AGENT_MODEL_REGISTRY_HOME`
+      to the registry home (`.agent/INSTANTIATE.md`, S2 order) before you run the Pester
+      suites under `core/tools/tests/`. Without it, a suite that resolves a model fails on
+      the registry lookup, not on the change under test.
 - [ ] `python scripts/instantiate.py --config <vars> --dry-run` shows sensible substitutions
 - [ ] Grep package for the source slug (case-insensitive) → only hits inside `scripts/placeholders.py`
 - [ ] Open `core/.agent/skills/subagent-delegation/SKILL.md` — decision table still fail-closed when `fresh_worker` is unset

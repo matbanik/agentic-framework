@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
-import review_ledger
+import review_ledger  # noqa: E402
 
 SCHEMA = TOOLS.parent / '.agent/schemas/review-verdict.schema.v2.json'
 ADAPTER = TOOLS / 'adapt_output_schema.py'
