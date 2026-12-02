@@ -83,6 +83,26 @@ On the member, `$FleetHome` is `$HOME\.agent\fleet`, for the user the member run
    orchestrator machine sends `ping`. Then finish your report: what you installed, each version, and what
    still needs a human.
 
+## Windows CI slots
+
+The kit in `.agent/fleet/win-ci/` puts one GitHub Actions runner slot on a Windows member. The
+hub feeds each slot one just-in-time runner configuration at a time.
+
+1. On the member, as an administrator, run `setup-ci-slot.ps1 -Role <a-z> -Root <folder>
+   -RunnerZip <runner zip>`. The script refuses a machine that is not ready (for example
+   `longpaths_off` or `sac_on`) and prints `setup_ok <role>` when the slot task is registered.
+2. On the hub, copy `members.example.conf` to `members.conf` in the hub folder and add one
+   `member=<role> <ssh alias>` line for each member. Mark at most one member `e2e`.
+3. Run `win_jit_feeder.sh check-conf` (`conf_ok members=<n>`), then run
+   `win_jit_feeder.sh loop` as a scheduled task on the hub.
+4. Before maintenance on a member, run `win-ci-jit.ps1 drain <owner>` on it. Run
+   `win-ci-jit.ps1 resume <owner>` after the maintenance.
+
+A pull request never runs on a self-hosted slot. Route a job to the pool only with the guard
+`${{ github.event_name != 'pull_request' && vars.<POOL_VAR> || '<hosted label>' }}`, and only in
+a workflow whose triggers hold no `pull_request_target`, `workflow_run` or `issue_comment`: under
+those events `github.event_name` is not `pull_request`, so the guard selects the pool.
+
 ## Linux
 
 ## macOS
