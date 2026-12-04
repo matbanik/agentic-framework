@@ -53,3 +53,12 @@ Return a concise status with:
 3. Blocking checks are green.
 4. Under-specified behaviors are resolved via sources or explicit human decision.
 5. Human approval gate is satisfied for merge/release/deploy actions.
+
+## Campaign mode
+
+In campaign mode, the tick engine runs the sessions of a campaign. The human controls the campaign with the `/orchestrate` workflow (`.agent/workflows/orchestrate.md`).
+
+1. Must Do item 7 stays in force. Get the explicit approval of the human before a merge, a release or a deploy. The engine never pushes, merges, tags, releases or deploys.
+2. The orchestrator never authors an `approved` verdict. The review verdicts come from the independent reviewer.
+3. Use only the `/orchestrate` verbs to start, pause, resume and stop a campaign. The `start` and `review` verbs need a line that the human typed.
+4. Read `.agent/skills/campaign-orchestration/SKILL.md` before you do campaign work.

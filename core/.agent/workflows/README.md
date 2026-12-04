@@ -16,6 +16,7 @@ your harness's own command mapping.
 | `delegated-plan-creation` | `.agent/workflows/delegated-plan-creation.md` | **claude_cli** — `architect` for very-large single-shot architecture tasks, `coordinator` otherwise; `builder` handles delegated bulk work (classes resolved via `.agent/docs/model-routing.md`) — for plan Steps 1-4; **orchestrator** handles the `external_reviewer` review loop (Step 5). Use when planning benefits from deeper reasoning or to preserve orchestrator context. |
 | `execution-session` | `.agent/workflows/execution-session.md` | current_agent (auto-dispatches `/execution-critical-review` at Step 4c) |
 | `orchestrated-delivery` | `.agent/workflows/orchestrated-delivery.md` | current_agent |
+| `orchestrate` | `.agent/workflows/orchestrate.md` | current_agent (runs one `tools/orch.py` engine verb for each workflow verb; reads `.agent/skills/campaign-orchestration/SKILL.md`; never a push, merge or release) |
 | `pre-build-research` | `.agent/workflows/pre-build-research.md` | current_agent |
 | `tdd-implementation` | `.agent/workflows/tdd-implementation.md` | current_agent |
 | `validation-review` | `.agent/workflows/validation-review.md` | **external_reviewer** (primary `codex_cli`; full chain in `.agent/docs/model-routing.md`) — dispatch per Step 0, do NOT self-review |
