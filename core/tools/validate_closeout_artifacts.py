@@ -56,10 +56,29 @@ from pathlib import Path
 from typing import Any, Iterator, NamedTuple, cast
 
 if __package__ == "tools":
-    from tools.completion_preflight import PENDING_SETS, STAGE_GATE, STAGE_STATUS, STAGES
+    # PENDING_SETS stays importable here as the legacy sets: the stage tests read it.
+    from tools.completion_preflight import (
+        FORMAT_C5,
+        PENDING_SETS,
+        STAGE_GATE,
+        STAGE_STATUS,
+        STAGES,
+        CloseoutFormatError,
+        closeout_format,
+        pending_set_for,
+    )
     from tools.durable_evidence import blocked_evidence_problems, evidence_problems
 else:
-    from completion_preflight import PENDING_SETS, STAGE_GATE, STAGE_STATUS, STAGES
+    from completion_preflight import (
+        FORMAT_C5,
+        PENDING_SETS,
+        STAGE_GATE,
+        STAGE_STATUS,
+        STAGES,
+        CloseoutFormatError,
+        closeout_format,
+        pending_set_for,
+    )
     from durable_evidence import blocked_evidence_problems, evidence_problems
 
 SCHEMA_VERSION = "closeout-review-state.v1"
@@ -2143,6 +2162,12 @@ TASK_ROW_RE = re.compile(
     r" *`?(?P<status>\[[ x/B/]+\])`? *\|$"
 )
 DEFAULT_CLOSEOUT_REQUIRED_ROWS = frozenset({"H1-7", "H2-1", "H2-2", "H2-3", "H2-4", "H2-5"})
+#: ``C_SETS``: the closeout rows a ``c5`` task needs, the C form of
+#: ``DEFAULT_CLOSEOUT_REQUIRED_ROWS``. The row formats themselves are defined once, in
+#: ``completion_preflight`` (``closeout_format``).
+C_CLOSEOUT_REQUIRED_ROWS = frozenset({"C2", "C3", "C4"})
+#: The refusal token of ``RP_BLOCK_RULE``: a ``c5`` task carries no ``run_parameters``.
+C_FORMAT_RUN_PARAMETERS_TOKEN = "c_format_with_run_parameters"
 _ROW_NUMBER = re.compile(r"[0-9]+")
 
 
@@ -2194,13 +2219,34 @@ def _blocked_detail(problems: dict[str, list[str]]) -> str:
     return f" ({' | '.join(parts)})" if parts else ""
 
 
+def _row_format(text: str) -> str:
+    """Return the closeout row format of a task text (``FORMAT_RULE``).
+
+    Raises:
+        Refuse: The task holds both row formats (``closeout_format_mixed``).
+    """
+    try:
+        return closeout_format(_task_row_ids(text))
+    except CloseoutFormatError as exc:
+        raise Refuse(str(exc)) from exc
+
+
 def _closeout_required_rows(task: Path) -> set[str]:
+    """The closeout rows a task needs: its ``closeout_required_rows`` override, or the
+    default set of its row format (``C_CLOSEOUT_REQUIRED_ROWS`` for ``c5``).
+
+    Raises:
+        Refuse: The task holds both row formats (``closeout_format_mixed``).
+    """
     text = _read(task)
+    row_format = _row_format(text)
     override = _frontmatter_data(text.replace("\r\n", "\n"), label="task").get(
         "closeout_required_rows"
     )
     if isinstance(override, str) and override.strip():
         return _parse_row_ids(override, _task_row_ids(text))
+    if row_format == FORMAT_C5:
+        return set(C_CLOSEOUT_REQUIRED_ROWS)
     return set(DEFAULT_CLOSEOUT_REQUIRED_ROWS)
 
 
@@ -3114,11 +3160,12 @@ def _depends_column(lines: list[str]) -> int | None:
 def _stage_pending_rows(run: _StageRun) -> str | None:
     """Every row is ``[x]``, open inside the stage's pending set, or an accepted ``[B]``
     whose dependencies are closed; at ``final`` H2-6 is provisional until the finalize op
-    is reconciled."""
+    is reconciled. The pending set is the one of the task's row format
+    (``pending_set_for``); a task that holds both formats is refused."""
     task = Path(run.args.task)
     text = _read(task)
     lines = text.splitlines()
-    pending = PENDING_SETS[run.stage]
+    pending = pending_set_for(_row_format(text), run.stage)
     rows = [(match, line) for line in lines if (match := TASK_ROW_RE.match(line))]
     known = {match.group("id") for match, _ in rows}
     open_rows = {match.group("id") for match, _ in rows if match.group("status") in _OPEN_MARKS}
@@ -3208,7 +3255,37 @@ def _stage_stop_gate(run: _StageRun) -> str | None:
     return None
 
 
+def _refuse_c_format_run_parameters(plan: Path, task: Path) -> None:
+    """``RP_BLOCK_RULE``: a ``c5`` task's plan carries no ``run_parameters`` block.
+
+    A ``c5`` plan is run by the orchestrator, which holds the run's parameters, so a
+    ``run_parameters`` block in either frontmatter is refused. A legacy task passes.
+
+    Raises:
+        Refuse: The task is ``c5`` and the plan or the task frontmatter holds a
+            ``run_parameters`` block (``c_format_with_run_parameters``), or the task
+            holds both row formats (``closeout_format_mixed``).
+    """
+    task_text = _read(task).replace("\r\n", "\n")
+    if _row_format(task_text) != FORMAT_C5:
+        return
+    carriers = [
+        label
+        for label, text in (
+            (f"plan {plan.name}", _read(plan).replace("\r\n", "\n")),
+            (f"task {task.name}", task_text),
+        )
+        if "run_parameters" in _frontmatter_data(text, label=label)
+    ]
+    _require(
+        not carriers,
+        f"{C_FORMAT_RUN_PARAMETERS_TOKEN}: the task uses the C rows, so its plan "
+        f"carries no run_parameters block; found in {carriers}",
+    )
+
+
 def _stage_run_parameters(run: _StageRun) -> str | None:
+    _refuse_c_format_run_parameters(Path(run.args.plan), Path(run.args.task))
     grouping = getattr(run.args, "grouping", None)
     validate_run_parameters(
         Path(run.args.plan), Path(run.args.task), grouping=None if grouping is None else Path(grouping)

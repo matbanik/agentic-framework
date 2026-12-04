@@ -247,11 +247,24 @@ SESSION_OWNERSHIP_KEYS = (
     "hold",
     "planning",
 )
+# AC-961.3 (NEEDS_RULE): the key of the new grouping format. It is not in
+# ``SESSION_OWNERSHIP_KEYS``, which stays the AC-924.1 tuple of the old format. An
+# entry that writes it is a new-format entry: ``tier`` is optional and ``owns`` is
+# not an input to the overlap refusal.
+SESSION_NEEDS_KEY = "needs"
+SESSION_SPEC_KEYS = (*SESSION_OWNERSHIP_KEYS, SESSION_NEEDS_KEY)
+# The items of a ``needs`` list. The old ``vm: true`` reads as ``vm`` and the old
+# ``e2e: true`` reads as ``display``.
+NEEDS_ITEMS = ("os:windows", "os:linux", "os:macos", "display", "vm")
+# AC-961.4 (EDGE_RULE): an ``after`` item is a session id or a map of these keys.
+EDGE_KINDS = ("needs-output", "same-function", "human", "external")
+EDGE_FIELDS = ("session", "kind", "source", "artifact", "reason")
 SIZE_VALUES = ("small", "small-to-medium", "medium", "medium-to-large", "large")
 REVIEW_EFFORT_VALUES = ("class-default", "one-tier-up")
 HOLD_KINDS = ("external", "human")
 PLANNING_VALUES = ("any-time", "early-refresh", "wait-at-r0")
 _HOLD_FIELDS = ("kind", "reason")
+_OLD_NEEDS = {"vm": "vm", "e2e": "display"}
 _SPEC_CHOICES: dict[str, tuple[str, ...]] = {
     "size": SIZE_VALUES,
     "review_effort": REVIEW_EFFORT_VALUES,
@@ -1294,16 +1307,38 @@ class Hold:
 
 
 @dataclass(frozen=True)
+class Edge:
+    """One ``after`` map item of ``EDGE_RULE`` (AC-961.4, design section 7.2).
+
+    ``session`` is the session that must come first, ``kind`` one of ``EDGE_KINDS``.
+    ``source``, ``artifact`` and ``reason`` are the texts of the double-quoted
+    values: the file or record that the edge reads, the output or version that it
+    needs, and why. A ``same-function`` edge has a ``reason`` that is not empty.
+    """
+
+    session: str
+    kind: str
+    source: str
+    artifact: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class SessionSpec:
     """One session of a ``## Session Ownership`` block with every key parsed (AC-924.1).
 
     An absent spec key takes its default: ``after`` ``()``, ``vm`` and ``e2e``
     ``False``, and ``None`` ("not stated") for ``size``, ``review_effort``, ``hold``
     and ``planning``.
+
+    AC-961.3: the ``needs`` property gives the ``needs`` items of an old-format entry
+    from its flags: ``vm`` gives ``vm`` and ``e2e`` gives ``display``. An entry that
+    writes ``needs`` or an ``after`` map reads as a ``NeedsSessionSpec``, which keeps
+    the written items. The fields of this class stay the AC-924.1 fields.
     """
 
     session: str
-    tier: int
+    tier: int | None
     owns: tuple[str, ...]
     after: tuple[str, ...] = ()
     size: str | None = None
@@ -1312,6 +1347,112 @@ class SessionSpec:
     e2e: bool = False
     hold: Hold | None = None
     planning: str | None = None
+
+    @property
+    def needs(self) -> tuple[str, ...]:
+        """The ``needs`` items (NEEDS_RULE); here derived from ``vm`` and ``e2e``."""
+        flags = {"vm": self.vm, "e2e": self.e2e}
+        return tuple(item for key, item in _OLD_NEEDS.items() if flags[key])
+
+    @property
+    def edges(self) -> tuple[Edge, ...]:
+        """The ``after`` map items (EDGE_RULE); an entry of plain ids has none."""
+        return ()
+
+    @property
+    def new_format(self) -> bool:
+        """True when the entry writes ``needs`` (then ``tier`` may be None)."""
+        return False
+
+
+@dataclass(frozen=True)
+class NeedsSessionSpec(SessionSpec):
+    """A ``SessionSpec`` that writes ``needs`` or an ``after`` map (AC-961.3, AC-961.4).
+
+    ``after`` holds the session id of each item, a plain id or a map, in file order.
+    ``edge_items`` holds the map items. ``need_items`` holds the written ``needs``
+    items, and ``needs_written`` is True when the entry writes ``needs``; then
+    ``vm`` and ``e2e`` come from the ``vm`` and ``display`` items.
+    """
+
+    need_items: tuple[str, ...] = ()
+    edge_items: tuple[Edge, ...] = ()
+    needs_written: bool = False
+
+    @property
+    def needs(self) -> tuple[str, ...]:
+        """The written ``needs`` items, or the items derived from the old flags."""
+        return self.need_items if self.needs_written else super().needs
+
+    @property
+    def edges(self) -> tuple[Edge, ...]:
+        """The ``after`` map items, in file order."""
+        return self.edge_items
+
+    @property
+    def new_format(self) -> bool:
+        """True when the entry writes ``needs``."""
+        return self.needs_written
+
+
+def needs_refusal(owner: str, items: Sequence[object]) -> tuple[str, str] | None:
+    """The ``(reason, detail)`` of a bad ``needs`` list of ``owner``, or None (NEEDS_RULE).
+
+    Each item is one of ``NEEDS_ITEMS``, and each item is named once. The reason is
+    ``needs:<owner>``; each reader adds its own prefix.
+    """
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or item not in NEEDS_ITEMS:
+            return (
+                f"needs:{owner}",
+                f"a needs item is one of {', '.join(NEEDS_ITEMS)}, got {item!r}",
+            )
+        if item in seen:
+            return (f"needs:{owner}", f"{owner} names the needs item {item} twice")
+        seen.add(item)
+    return None
+
+
+def needs_flags(needs: Sequence[str]) -> tuple[bool, bool]:
+    """``(vm, e2e)`` of a ``needs`` list: the ``vm`` item and the ``display`` item."""
+    return ("vm" in needs, "display" in needs)
+
+
+def edge_refusal(owner: str, edge: Edge) -> tuple[str, str] | None:
+    """The ``(reason, detail)`` of a bad ``after`` map of ``owner``, or None (EDGE_RULE).
+
+    The reasons are ``after:<owner>`` for a target that is not a session id or that
+    is ``owner`` itself, ``edge_unknown:<owner>:<target>`` for a kind outside
+    ``EDGE_KINDS``, and ``edge_reason:<owner>`` for a ``same-function`` edge with
+    an empty reason. Each reader adds its own prefix.
+    """
+    if not _SESSION_ID_RE.fullmatch(edge.session) or edge.session == owner:
+        return (
+            f"after:{owner}",
+            f"an after map names another session id, got {edge.session!r}",
+        )
+    if edge.kind not in EDGE_KINDS:
+        return (
+            f"edge_unknown:{owner}:{edge.session}",
+            f"an edge kind is one of {', '.join(EDGE_KINDS)}, got {edge.kind!r}",
+        )
+    if edge.kind == "same-function" and not edge.reason.strip():
+        return (
+            f"edge_reason:{owner}",
+            f"the same-function edge to {edge.session} needs a reason that is not empty",
+        )
+    return None
+
+
+def _quoted_text(rest: str) -> str | None:
+    """The text of a double-quoted value, which may be empty; ``None`` for another form."""
+    if len(rest) < 2 or rest[0] != '"' or rest[-1] != '"':
+        return None
+    inner = rest[1:-1]
+    if '"' in inner or "\\" in inner:
+        return None
+    return inner
 
 
 def _hold_reason(rest: str) -> str | None:
@@ -1340,11 +1481,25 @@ def parse_session_spec(block: Sequence[str]) -> list[SessionSpec]:
     * ``hold``: ``null``, or a block map at indent 6 with exactly ``kind`` (one of
       ``HOLD_KINDS``) and ``reason`` (a non-empty double-quoted text).
 
+    The new format (AC-961.3 and AC-961.4) adds two forms:
+
+    * ``needs``: a block list of ``NEEDS_ITEMS`` at indent 6, each once, or ``[]``.
+      An entry that writes ``needs`` is a new-format entry. It may leave out
+      ``tier``, and it may not write ``vm`` or ``e2e``.
+    * An ``after`` item may be a map (``EDGE_RULE``): ``- session: <id>`` at indent
+      6, then ``kind`` (one of ``EDGE_KINDS``), ``source``, ``artifact`` and
+      ``reason`` (double-quoted texts) at indent 8, each once. Plain ids and maps
+      mix in one list.
+
     Raises:
         Refusal: ``ownership_bad:extra_key:<key>``, ``ownership_bad:sessions``,
             ``ownership_bad:session_id:<id>``, ``ownership_bad:duplicate:<id>``,
             ``ownership_bad:<key>:<session>`` (a missing ``tier`` or ``owns``, a
             repeated key, or a value of the wrong type or outside its set),
+            ``ownership_bad:spec_mixed:<session>`` (``needs`` with ``vm`` or
+            ``e2e``), ``ownership_bad:edge_unknown:<session>:<target>`` (an edge
+            kind outside ``EDGE_KINDS``), ``ownership_bad:edge_reason:<session>``
+            (a ``same-function`` edge with an empty reason),
             ``ownership_bad:syntax`` or ``entry_bad:<entry>``.
     """
     lines = _session_block_lines(block)
@@ -1372,14 +1527,54 @@ def parse_session_spec(block: Sequence[str]) -> list[SessionSpec]:
     choices: dict[str, str] = {}
     flags: dict[str, bool] = {}
     hold: Hold | None = None
-    # The open ``hold:`` block map, and the open block list ("owns" or "after").
+    needs: list[str] = []
+    edges: list[Edge] = []
+    # The open ``hold:`` block map, the open block list ("owns", "after" or
+    # "needs"), and the open ``after`` map item with its line number.
     hold_map: dict[str, str] | None = None
     list_key: str | None = None
+    edge_map: dict[str, str] | None = None
     keys: set[str] = set()
+
+    def end_edge(number: int) -> None:
+        """Close the open ``after`` map item: each of ``EDGE_FIELDS`` once, then the rule."""
+        nonlocal edge_map
+        if edge_map is None:
+            return
+        missing = [field for field in EDGE_FIELDS if field not in edge_map]
+        if missing:
+            raise Refusal(
+                f"ownership_bad:after:{session}",
+                f"line {number}: an after map has no {' or '.join(missing)}",
+            )
+        edge = Edge(
+            session=edge_map["session"],
+            kind=edge_map["kind"],
+            source=edge_map["source"],
+            artifact=edge_map["artifact"],
+            reason=edge_map["reason"],
+        )
+        edge_map = None
+        bad = edge_refusal(str(session), edge)
+        if bad is not None:
+            raise Refusal(f"ownership_bad:{bad[0]}", f"line {number}: {bad[1]}")
+        if edge.session in after:
+            raise Refusal(
+                f"ownership_bad:after:{session}",
+                f"line {number}: after names {edge.session} twice",
+            )
+        after.append(edge.session)
+        edges.append(edge)
 
     def end_open(number: int) -> None:
         """Close the open ``hold`` map or block list before the next key or session."""
         nonlocal hold, hold_map, list_key
+        end_edge(number)
+        if list_key == "needs" and not needs:
+            raise Refusal(
+                f"ownership_bad:needs:{session}",
+                f"line {number}: write an empty needs list as 'needs: []'",
+            )
         if hold_map is not None:
             missing = [field for field in _HOLD_FIELDS if field not in hold_map]
             if missing:
@@ -1400,22 +1595,53 @@ def parse_session_spec(block: Sequence[str]) -> list[SessionSpec]:
         if session is None:
             return
         end_open(number)
-        if tier is None:
+        new_format = SESSION_NEEDS_KEY in keys
+        mixed = sorted(key for key in _OLD_NEEDS if key in keys)
+        if new_format and mixed:
+            raise Refusal(
+                f"ownership_bad:spec_mixed:{session}",
+                f"{session} writes needs and {' and '.join(mixed)}: write the vm "
+                "and display items in needs only",
+            )
+        if tier is None and not new_format:
             raise Refusal(f"ownership_bad:tier:{session}", f"{session} has no tier")
         if owns is None:
             raise Refusal(f"ownership_bad:owns:{session}", f"{session} has no owns")
+        if new_format:
+            vm, e2e = needs_flags(needs)
+        else:
+            vm, e2e = flags.get("vm", False), flags.get("e2e", False)
+        if not new_format and not edges:
+            specs.append(
+                SessionSpec(
+                    session=session,
+                    tier=tier,
+                    owns=tuple(owns),
+                    after=tuple(after),
+                    size=choices.get("size"),
+                    review_effort=choices.get("review_effort"),
+                    vm=vm,
+                    e2e=e2e,
+                    hold=hold,
+                    planning=choices.get("planning"),
+                )
+            )
+            return
         specs.append(
-            SessionSpec(
+            NeedsSessionSpec(
                 session=session,
                 tier=tier,
                 owns=tuple(owns),
                 after=tuple(after),
                 size=choices.get("size"),
                 review_effort=choices.get("review_effort"),
-                vm=flags.get("vm", False),
-                e2e=flags.get("e2e", False),
+                vm=vm,
+                e2e=e2e,
                 hold=hold,
                 planning=choices.get("planning"),
+                need_items=tuple(needs),
+                edge_items=tuple(edges),
+                needs_written=new_format,
             )
         )
 
@@ -1444,9 +1670,30 @@ def parse_session_spec(block: Sequence[str]) -> list[SessionSpec]:
             seen.add(session)
             tier, owns, after, keys = None, None, [], set()
             choices, flags, hold, hold_map, list_key = {}, {}, None, None, None
+            needs, edges, edge_map = [], [], None
             continue
         if session is None:
             raise Refusal("ownership_bad:syntax", f"line {number}: want '  <id>:'")
+        if edge_map is not None and indent > 6:
+            # A line of the open after map: one key of EDGE_FIELDS, at indent 8.
+            key = _KEY_LINE_RE.fullmatch(text) if indent == 8 else None
+            field = key.group(1) if key is not None else ""
+            if key is None or field not in EDGE_FIELDS or field in edge_map:
+                raise Refusal(
+                    f"ownership_bad:after:{session}",
+                    f"line {number}: an after map holds {', '.join(EDGE_FIELDS)} "
+                    "at indent 8, each once",
+                )
+            rest = key.group(2).strip()
+            text_value = rest if field in ("session", "kind") else _quoted_text(rest)
+            if text_value is None:
+                raise Refusal(
+                    f"ownership_bad:after:{session}",
+                    f"line {number}: the after map {field} is a double-quoted "
+                    f"text with no '\"' or '\\' inside, got {rest!r}",
+                )
+            edge_map[field] = text_value
+            continue
         if hold_map is not None and indent > 4:
             # A line of the open hold map: exactly kind and reason, at indent 6.
             key = _KEY_LINE_RE.fullmatch(text) if indent == 6 else None
@@ -1488,6 +1735,12 @@ def parse_session_spec(block: Sequence[str]) -> list[SessionSpec]:
                 owns.append(_unquote(value, "owns"))
                 continue
             if list_key == "after":
+                end_edge(number)
+                first = _KEY_LINE_RE.fullmatch(value)
+                if indent == 6 and first is not None and first.group(1) == "session":
+                    # The first line of an after map item (EDGE_RULE).
+                    edge_map = {"session": first.group(2).strip()}
+                    continue
                 if (
                     indent != 6
                     or not _SESSION_ID_RE.fullmatch(value)
@@ -1501,9 +1754,17 @@ def parse_session_spec(block: Sequence[str]) -> list[SessionSpec]:
                     )
                 after.append(value)
                 continue
+            if list_key == SESSION_NEEDS_KEY:
+                bad = needs_refusal(str(session), [*needs, value])
+                if indent != 6:
+                    bad = (f"needs:{session}", "needs lists its items at indent 6")
+                if bad is not None:
+                    raise Refusal(f"ownership_bad:{bad[0]}", f"line {number}: {bad[1]}")
+                needs.append(value)
+                continue
             raise Refusal(
                 "ownership_bad:syntax",
-                f"line {number}: a list item outside owns or after",
+                f"line {number}: a list item outside owns, after or needs",
             )
         if indent == 4:
             end_open(number)
@@ -1511,11 +1772,11 @@ def parse_session_spec(block: Sequence[str]) -> list[SessionSpec]:
             if key is None:
                 raise Refusal("ownership_bad:syntax", f"line {number}: want 'key:'")
             name, rest = key.group(1), key.group(2).strip()
-            if name not in SESSION_OWNERSHIP_KEYS:
+            if name not in SESSION_SPEC_KEYS:
                 raise Refusal(
                     f"ownership_bad:extra_key:{name}",
                     f"line {number}: a session takes only "
-                    f"{', '.join(SESSION_OWNERSHIP_KEYS)}",
+                    f"{', '.join(SESSION_SPEC_KEYS)}",
                 )
             if name in keys:
                 raise Refusal(
@@ -1531,7 +1792,7 @@ def parse_session_spec(block: Sequence[str]) -> list[SessionSpec]:
                         f"got {rest!r}",
                     )
                 tier = int(rest)
-            elif name in ("owns", "after"):
+            elif name in ("owns", "after", SESSION_NEEDS_KEY):
                 if rest not in ("", "[]"):
                     raise Refusal(
                         f"ownership_bad:{name}:{session}",
@@ -1587,11 +1848,16 @@ def _parse_session_ownership(block: Sequence[str]) -> list[tuple[str, int, list[
     The projection of ``parse_session_spec`` (AC-924.2): a block with only ``tier``
     and ``owns`` parses as before, and the spec keys do not change the tuples.
 
+    A new-format entry (``needs``, AC-961.3) is not in the projection: in that
+    format ``owns`` is not an input to the overlap refusal, and ``tier`` is optional.
+
     Raises:
         Refusal: each refusal of ``parse_session_spec``.
     """
     return [
-        (spec.session, spec.tier, list(spec.owns)) for spec in parse_session_spec(block)
+        (spec.session, spec.tier, list(spec.owns))
+        for spec in parse_session_spec(block)
+        if not spec.new_format and spec.tier is not None
     ]
 
 

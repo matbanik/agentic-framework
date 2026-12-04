@@ -393,6 +393,96 @@ def _load_authority() -> ModuleType:
     return importlib.import_module(name)
 
 
+def _load_preflight() -> ModuleType:
+    """The completion preflight (``tools/completion_preflight.py``), under this module's package.
+
+    It holds ``closeout_format``, the one statement of the closeout row formats.
+    """
+    name = (
+        "tools.completion_preflight"
+        if __package__ == "tools"
+        else "completion_preflight"
+    )
+    return importlib.import_module(name)
+
+
+def _row_markers(text: str, ident: str) -> list[str]:
+    """Return the status markers of the task-table rows whose id is ``ident``."""
+    markers: list[str] = []
+    for line in text.splitlines():
+        marker = _status_cell(line)
+        if marker is None:
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if cells and cells[0].strip("`*_ ").strip() == ident:
+            markers.append(marker)
+    return markers
+
+
+def _format_error_verdict(text: str, rel: str, exc: Exception) -> Verdict:
+    """The fail-closed verdict when the row format cannot be read."""
+    return (
+        False,
+        f"DONE not reached: the closeout row format of {rel} cannot be read "
+        f"(closeout_format_error:{type(exc).__name__}); the gate fails closed.",
+        "closeout_format_error",
+        len(count_open_rows(text)),
+        rel,
+        None,
+        None,
+    )
+
+
+def _format_verdict(text: str, rel: str, released: str | None) -> Verdict | None:
+    """The row-format rules of an allow branch, or None when they allow it.
+
+    ``released`` is the recorded ``done`` release, or None on the all-rows-complete
+    branch. A task that holds both row formats is not DONE (``closeout_format_mixed``),
+    and so is a task whose format cannot be read, since the gate fails closed. A ``c5``
+    task with ``released:done`` is DONE only when its land row (C5) is ``[x]``; a legacy
+    task passes unchanged.
+    """
+    try:
+        preflight = _load_preflight()
+        mixed_error: type[Exception] = preflight.CloseoutFormatError
+    except Exception as exc:
+        return _format_error_verdict(text, rel, exc)
+    try:
+        row_format = preflight.closeout_format(preflight.task_row_ids(text))
+    except mixed_error as exc:
+        return (
+            False,
+            f"DONE not reached: {exc} (in {rel}). Keep one closeout row format in the "
+            'task, or record another sanctioned stop with stop_gate: "released:<reason>".',
+            "closeout_format_mixed",
+            len(count_open_rows(text)),
+            rel,
+            None,
+            None,
+        )
+    except Exception as exc:
+        return _format_error_verdict(text, rel, exc)
+    if released is None or row_format != preflight.FORMAT_C5:
+        return None
+    done_row = str(preflight.C_DONE_ROW)
+    markers = _row_markers(text, done_row)
+    if markers and all(marker in ("[x]", "[X]") for marker in markers):
+        return None
+    state = ", ".join(markers) or "absent"
+    return (
+        False,
+        f"DONE not reached: {rel} uses the C rows and records "
+        f'stop_gate: "released:{released}", but its land row {done_row} is {state}. '
+        f"A C-row plan is DONE only when {done_row} is [x]; finish {done_row}, or record "
+        'another sanctioned stop with stop_gate: "released:<reason>".',
+        "c5_not_done",
+        len(count_open_rows(text)),
+        rel,
+        None,
+        None,
+    )
+
+
 def plan_done(repo_root: Path, plan: str) -> tuple[bool, list[str]]:
     """The DONE predicate (``run_parameters status --plan``): ``(done, reasons)``; never raises.
 
@@ -782,6 +872,10 @@ def _evaluate(
     rel = active.as_posix()
     released = release_reason(frontmatter_stop_gate(text))
     open_rows = count_open_rows(text)
+    if released == "done" or (released is None and not open_rows):
+        refused = _format_verdict(text, rel, released)
+        if refused is not None:
+            return refused
     if released is not None:
         return (
             True,

@@ -257,6 +257,10 @@ Write both files to `docs/execution/plans/{YYYY-MM-DD}-{project-slug}/`:
 - `implementation-plan.md` — start from [`.agent/templates/PLAN-TEMPLATE.md`](file:///{{PROJECT_ROOT}}/.agent/templates/PLAN-TEMPLATE.md) (v2.0)
 - `task.md` — start from [`.agent/templates/TASK-TEMPLATE.md`](file:///{{PROJECT_ROOT}}/.agent/templates/TASK-TEMPLATE.md) (v2.1 — H1 pre-review / review barrier / H2 post-review closeout)
 
+**Closeout rows: two formats.** The `## Task Table` of `TASK-TEMPLATE.md` has two closeout formats. Use only one format in a `task.md`; the closeout tools refuse a mix (`closeout_format_mixed`).
+- **The `c5` format (the default).** Five closeout rows, C1 to C5, follow the `FW` row: C1 writes the handoff, C2 runs the review loop, C3 writes the reflection and the metrics, C4 runs the one full gate on the gate candidate, and C5 lands the work and runs the finalize packet. A `c5` plan has no `run_parameters` block (`c_format_with_run_parameters`): its commits use the user's standing commit grant or a typed direction. In the copy, write the `FW` id with no code marks.
+- **The legacy format (the path back).** The old closeout rows, `H1-1` to `H2-6`, are in the fenced block under **Old closeout rows (the path back)** in `TASK-TEMPLATE.md`. A plan that needs the grant rows `PC`, `COMMIT` and `H2-6` of a Step 0 `run_parameters` block uses the legacy format. Copy the rows out of the fence into the task table, in place of C1 to C5.
+
 > [!CAUTION]
 > **Template Pre-Flight (mandatory before writing):** (use your harness's `read_tool` — `Read`/`view_file`/etc., per `.agent/docs/harness-profiles.md`)
 > 1. Read → `.agent/templates/PLAN-TEMPLATE.md`

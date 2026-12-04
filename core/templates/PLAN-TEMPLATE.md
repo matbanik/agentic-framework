@@ -57,6 +57,10 @@ For a non-product plan with `meus: []`, replace the product rows with exactly on
 `.agent/context/handoffs/{YYYY-MM-DD}-{project-slug}-handoff.md`. The rolling project
 review remains `.agent/context/handoffs/{project-folder}-implementation-critical-review.md`.
 
+The closeout rows of `task.md` write and check this handoff set. In the `c5` format, row C1
+writes the handoff set and row C5 lands it with the finalize packet. In the legacy format of
+the path back, rows `H1-6` and `H1-6a` write it, and `COMMIT` and `H2-6` land it.
+
 ## Work Packages and Context Lifecycle
 
 Every work row declares its dependency and context behavior. `context_strategy` is

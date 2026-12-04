@@ -26,7 +26,10 @@ stderr, and exits 1. An argument error exits 2.
 
 Order rules (``must_follow``): the ``after`` ids of a session, and each session of the
 same grouping with a lower tier that shares an ``owns`` entry. Two sessions conflict
-when they share an ``owns`` entry or both use the test VM. ``eligible`` compares the
+when they share an ``owns`` entry or both use the test VM. NEEDS_RULE (AC-961.3):
+``owns`` is an input to the tier order and to a conflict only between two old-format
+sessions (``_owns_rule``); a new-format session keeps its ``after`` edges and the
+``vm`` and ``display`` caps. ``eligible`` compares the
 entries of a busy session or a reserving card as ``lanes.py`` admits a lane
 (``live_overlap``): NFC text, case-folded when the repository's ``core.ignorecase``
 is true, and component-aware. The order rules and the replay keep the guide rule
@@ -83,12 +86,19 @@ WEIGHTS: dict[str, float] = dict(
 )
 REVIEW_CAP = 3
 PLAN_COMMIT_CAP = 1
+# NEEDS_RULE (AC-961.3): VM_CAP counts the running sessions that need the item
+# ``vm``, and E2E_CAP counts the running sessions that need the item ``display``.
+# An old-format session gives these items from ``vm: true`` and ``e2e: true``.
 VM_CAP = 1
 E2E_CAP = 1
 CAPS_NOT_MODELED = (f"reviews:{REVIEW_CAP}", f"plan_commits:{PLAN_COMMIT_CAP}")
 SPEC_SCHEMA = "orch-spec/1"
 SPEC_TOP_KEYS = ("schema", "lanes", "sessions")
-SPEC_KEYS = ("lane", "size", "tier", "owns", "after", "vm")
+SPEC_KEYS = ("lane", "size", "tier", "owns", "after", "vm", "needs")
+# The keys that a fixture session must write: the old format writes ``tier`` and
+# ``vm``; the new format (AC-961.3) writes ``needs``, and ``tier`` is optional.
+_OLD_SPEC_REQUIRED = ("lane", "size", "tier", "owns", "after", "vm")
+_NEW_SPEC_REQUIRED = ("lane", "size", "owns", "after", "needs")
 ORDERS = ("critical-path", "guide")
 TREES = ("main", "lanes")
 PROGRESS_HEADING = "## Session Progress"
@@ -304,18 +314,36 @@ class Session:
     ``group`` is the fixture lane, or the grouping file: the tier order applies
     inside one group only. ``size`` is None when a grouping states no size:
     ``simulate`` refuses it, and the critical-path order gives it no weight.
+
+    NEEDS_RULE (AC-961.3): ``need_items`` is None for an old-format session; then
+    the ``needs`` property derives the items from ``vm`` and ``e2e``. A new-format
+    session keeps its written items, and ``vm`` and ``e2e`` come from them. A
+    new-format session may have ``tier`` None; it then takes no tier order.
+    EDGE_RULE (AC-961.4): ``after`` holds the id of each item, and ``edges`` holds
+    the map items.
     """
 
     sid: str
     lane: str
     group: str
     size: str | None
-    tier: int
+    tier: int | None
     owns: tuple[str, ...]
     after: tuple[str, ...]
     vm: bool = False
     e2e: bool = False
     hold: lanes.Hold | None = None
+    need_items: tuple[str, ...] | None = None
+    edges: tuple[lanes.Edge, ...] = ()
+
+    @property
+    def needs(self) -> tuple[str, ...]:
+        """The ``needs`` items: the written items, or the items of the old flags."""
+        if self.need_items is not None:
+            return self.need_items
+        return tuple(
+            item for flag, item in ((self.vm, "vm"), (self.e2e, "display")) if flag
+        )
 
 
 @dataclass(frozen=True)
@@ -390,11 +418,22 @@ def live_overlap(a: Sequence[str], b: Sequence[str], *, ignorecase: bool) -> lis
     return hits
 
 
+def _owns_rule(a: Session, b: Session) -> bool:
+    """True when ``owns`` is an input to the order and conflict rules of the pair.
+
+    NEEDS_RULE (AC-961.3): in the new format ``owns`` is not an input to a refusal.
+    Only a pair of two old-format sessions (``need_items`` None) applies it, as
+    ``lanes.py`` leaves a new-format entry out of its overlap refusal.
+    """
+    return a.need_items is None and b.need_items is None
+
+
 def must_follow(session: Session, sessions: Mapping[str, Session]) -> list[str]:
     """The sessions that must land before ``session`` starts, in input order.
 
     They are the ``after`` ids, and each session of the same group with a lower
-    tier that shares an ``owns`` entry with ``session``.
+    tier that shares an ``owns`` entry with ``session`` when both are old-format
+    (``_owns_rule``). A new-format session takes no tier order from ``owns``.
 
     Raises:
         ValueError: an ``after`` id is not a key of ``sessions``.
@@ -408,7 +447,10 @@ def must_follow(session: Session, sessions: Mapping[str, Session]) -> list[str]:
         if (
             other.sid != session.sid
             and other.group == session.group
+            and other.tier is not None
+            and session.tier is not None
             and other.tier < session.tier
+            and _owns_rule(session, other)
             and overlap(session.owns, other.owns)
         ):
             found.add(other.sid)
@@ -419,13 +461,18 @@ def conflicts(session: Session, sessions: Mapping[str, Session]) -> dict[str, Co
     """The other sessions that cannot run at the same time as ``session``.
 
     A session that shares no ``owns`` entry and does not use the VM with
-    ``session`` is not in the map.
+    ``session`` is not in the map. A shared ``owns`` entry counts only when both
+    sessions are old-format (``_owns_rule``).
     """
     out: dict[str, Conflict] = {}
     for other in sessions.values():
         if other.sid == session.sid:
             continue
-        entries = tuple(overlap(session.owns, other.owns))
+        entries = (
+            tuple(overlap(session.owns, other.owns))
+            if _owns_rule(session, other)
+            else ()
+        )
         vm = session.vm and other.vm
         if entries or vm:
             out[other.sid] = Conflict(entries, vm)
@@ -559,20 +606,31 @@ def _lane_of(sid: object) -> str:
 def _check_graph(sessions: Mapping[str, Session]) -> None:
     """Refuse an ``after`` id that is not a session, and a ``must_follow`` cycle.
 
+    EDGE_RULE (AC-961.4): an ``after`` map item to an unknown session gives
+    ``edge_unknown:<sid>:<id>``, and a cycle in which a session has a map item to
+    another member gives ``edge_cycle:<ids>``.
+
     Raises:
-        lanes.Refusal: ``after:<sid>:<id>`` or ``cycle:<ids>``.
+        lanes.Refusal: ``after:<sid>:<id>``, ``edge_unknown:<sid>:<id>``,
+            ``cycle:<ids>`` or ``edge_cycle:<ids>``.
     """
     for session in sessions.values():
+        mapped = {edge.session for edge in session.edges}
         for other in session.after:
             if other not in sessions:
+                kind = "edge_unknown" if other in mapped else "after"
                 raise lanes.Refusal(
-                    f"after:{session.sid}:{other}",
+                    f"{kind}:{session.sid}:{other}",
                     f"{session.sid} must follow {other}, which no input names",
                 )
     members = _cycle_members(_follow_map(sessions))
     if members:
+        inside = set(members)
+        mapped_cycle = any(
+            edge.session in inside for sid in members for edge in sessions[sid].edges
+        )
         raise lanes.Refusal(
-            "cycle:" + ",".join(members),
+            ("edge_cycle:" if mapped_cycle else "cycle:") + ",".join(members),
             "these sessions must each land before another of them starts",
         )
 
@@ -591,48 +649,141 @@ def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _spec_edge(sid: str, item: Mapping[str, object]) -> lanes.Edge:
+    """One ``after`` map item of a fixture session (EDGE_RULE, AC-961.4).
+
+    The map has exactly the keys of ``lanes.EDGE_FIELDS``, each a string.
+
+    Raises:
+        lanes.Refusal: ``after:<sid>`` for a bad map, ``edge_unknown:<sid>:<id>``
+            for an unknown kind, or ``edge_reason:<sid>`` for a ``same-function``
+            edge with an empty reason.
+    """
+    values = [item.get(key) for key in lanes.EDGE_FIELDS]
+    texts = [value for value in values if isinstance(value, str)]
+    if sorted(item) != sorted(lanes.EDGE_FIELDS) or len(texts) != len(values):
+        raise lanes.Refusal(
+            f"after:{sid}",
+            f"an after map has the string keys {list(lanes.EDGE_FIELDS)}",
+        )
+    session, kind, source, artifact, reason = texts
+    edge = lanes.Edge(
+        session=session, kind=kind, source=source, artifact=artifact, reason=reason
+    )
+    bad = lanes.edge_refusal(sid, edge)
+    if bad is not None:
+        raise lanes.Refusal(*bad)
+    return edge
+
+
+def _spec_needs(sid: str, value: Mapping[str, object]) -> tuple[str, ...] | None:
+    """The written ``needs`` items of a fixture session, or None for the old format.
+
+    Raises:
+        lanes.Refusal: ``spec_mixed:<sid>`` for ``needs`` together with ``vm``,
+            ``<key>:<sid>`` for a missing key of the format, ``needs:<sid>`` for a
+            bad ``needs`` list.
+    """
+    if "needs" in value and "vm" in value:
+        raise lanes.Refusal(
+            f"spec_mixed:{sid}", "write the vm item in needs, not the vm key"
+        )
+    new_format = "needs" in value
+    for key in _NEW_SPEC_REQUIRED if new_format else _OLD_SPEC_REQUIRED:
+        if key not in value:
+            raise lanes.Refusal(f"{key}:{sid}", "missing")
+    if not new_format:
+        return None
+    needs = value["needs"]
+    if not isinstance(needs, list):
+        raise lanes.Refusal(f"needs:{sid}", f"a list of {list(lanes.NEEDS_ITEMS)}")
+    items = _json_list(needs)
+    bad = lanes.needs_refusal(sid, items)
+    if bad is not None:
+        raise lanes.Refusal(*bad)
+    return tuple(str(item) for item in items)
+
+
+def _json_list(value: list[Any]) -> list[object]:
+    """The items of a JSON list, typed as objects for the checks that follow."""
+    return [item for item in value]
+
+
+def _json_map(value: dict[Any, Any]) -> dict[str, object]:
+    """A JSON object with its keys as strings, for the checks that follow."""
+    return {str(key): item for key, item in value.items()}
+
+
 def _spec_session(sid: str, value: object, lane_list: Sequence[str]) -> Session:
     """One fixture session, with each field checked.
 
+    An old-format session writes ``tier`` and ``vm``. A new-format session writes
+    ``needs`` (NEEDS_RULE, AC-961.3) and may leave out ``tier``. An ``after`` item
+    is a session id or a map of ``lanes.EDGE_FIELDS`` (EDGE_RULE, AC-961.4).
+
     Raises:
-        lanes.Refusal: ``key:<sid>:<key>`` for an unknown key, else
-            ``<field>:<sid>`` for the first missing or bad field.
+        lanes.Refusal: ``key:<sid>:<key>`` for an unknown key, else a
+            ``_spec_needs`` reason, else ``<field>:<sid>`` for the first missing or
+            bad field, else a ``_spec_edge`` reason.
     """
     if not isinstance(value, dict):
         raise lanes.Refusal(f"session:{sid}", "a session is one JSON object")
-    extra = [str(key) for key in value if key not in SPEC_KEYS]
+    fields = _json_map(value)
+    extra = [key for key in fields if key not in SPEC_KEYS]
     if extra:
         raise lanes.Refusal(f"key:{sid}:{extra[0]}", f"the keys are {list(SPEC_KEYS)}")
-    for key in SPEC_KEYS:
-        if key not in value:
-            raise lanes.Refusal(f"{key}:{sid}", "missing")
-    lane, size, tier = value["lane"], value["size"], value["tier"]
-    owns, after, vm = value["owns"], value["after"], value["vm"]
+    need_items = _spec_needs(sid, fields)
+    lane, size, tier = fields["lane"], fields["size"], fields.get("tier")
+    owns, after = fields["owns"], fields["after"]
     if not isinstance(lane, str) or lane not in lane_list:
         raise lanes.Refusal(f"lane:{sid}", f"one of {list(lane_list)}")
     if not isinstance(size, str) or size not in WEIGHTS:
         raise lanes.Refusal(f"size:{sid}", f"one of {list(WEIGHTS)}")
-    if not isinstance(tier, int) or isinstance(tier, bool) or tier < 1:
+    if (need_items is None or tier is not None) and (
+        not isinstance(tier, int) or isinstance(tier, bool) or tier < 1
+    ):
         raise lanes.Refusal(f"tier:{sid}", "a whole number of 1 or more")
-    if not isinstance(owns, list) or not all(
-        isinstance(entry, str) and entry for entry in owns
-    ):
+    owns_items = _json_list(owns) if isinstance(owns, list) else None
+    owned = [entry for entry in owns_items or () if isinstance(entry, str) and entry]
+    if owns_items is None or len(owned) != len(owns_items):
         raise lanes.Refusal(f"owns:{sid}", "a list of non-empty strings")
-    if not isinstance(after, list) or not all(
-        isinstance(other, str) for other in after
-    ):
-        raise lanes.Refusal(f"after:{sid}", "a list of session ids")
-    if not isinstance(vm, bool):
+    after_items = _json_list(after) if isinstance(after, list) else None
+    if after_items is None:
+        raise lanes.Refusal(f"after:{sid}", "a list of session ids or after maps")
+    vm_flag = fields.get("vm", False)
+    if need_items is None and not isinstance(vm_flag, bool):
         raise lanes.Refusal(f"vm:{sid}", "true or false")
+    ids: list[str] = []
+    edges: list[lanes.Edge] = []
+    for item in after_items:
+        if isinstance(item, dict):
+            edge = _spec_edge(sid, _json_map(item))
+            if edge.session in ids:
+                raise lanes.Refusal(
+                    f"after:{sid}", f"{sid} names {edge.session} in after twice"
+                )
+            edges.append(edge)
+            ids.append(edge.session)
+        elif not isinstance(item, str):
+            raise lanes.Refusal(f"after:{sid}", "a list of session ids or after maps")
+        elif item not in ids:
+            ids.append(item)
+    if need_items is None:
+        vm, e2e = vm_flag is True, False
+    else:
+        vm, e2e = lanes.needs_flags(need_items)
     return Session(
         sid=sid,
         lane=lane,
         group=lane,
         size=size,
-        tier=tier,
-        owns=tuple(owns),
-        after=tuple(dict.fromkeys(after)),
+        tier=tier if isinstance(tier, int) else None,
+        owns=tuple(owned),
+        after=tuple(ids),
         vm=vm,
+        e2e=e2e,
+        need_items=need_items,
+        edges=tuple(edges),
     )
 
 
@@ -735,6 +886,8 @@ def _read_groupings(
                 vm=spec.vm,
                 e2e=spec.e2e,
                 hold=spec.hold,
+                need_items=spec.needs if spec.new_format else None,
+                edges=spec.edges,
             )
             sids.append(spec.session)
         files.append((Path(path), text, sids))
@@ -1234,7 +1387,10 @@ def eligible(
     session runs, or an unmapped reserving card has ``repo`` as its worktree. A
     ``conflict`` with a busy session or a reserving card is a ``live_overlap`` hit
     under ``ignorecase`` (the repository's ``core.ignorecase``); the ``after`` order
-    keeps the guide rule (``must_follow``).
+    keeps the guide rule (``must_follow``). A ``conflict`` applies only to an
+    old-format candidate: with a busy session that is old-format too
+    (``_owns_rule``), and with a reserving card that maps to no session
+    (NEEDS_RULE, AC-961.3).
 
     Raises:
         lanes.Refusal: ``status:<sid>:<status>`` for a status outside the
@@ -1284,13 +1440,15 @@ def eligible(
         if trees == "main" and (busy or top_cards):
             reasons.append("tree_busy")
         for other in busy:
+            if not _owns_rule(session, sessions[other]):
+                continue
             reasons += [
                 f"conflict:{other}:{hit}"
                 for hit in live_overlap(owns[sid], owns[other], ignorecase=ignorecase)
             ]
         if session.vm and any(sessions[other].vm for other in busy):
             reasons.append("vm_busy")
-        for card in loose:
+        for card in loose if session.need_items is None else ():
             reasons += [
                 f"conflict:{card.lane}:{hit}"
                 for hit in live_overlap(owns[sid], card.owns, ignorecase=ignorecase)

@@ -47,6 +47,15 @@ the rows of the stage's pending set (``PENDING_SETS``) stay open, ``stop_gate`` 
 ``armed`` before ``final`` and ``released:done`` at it, and ``plan_task_status``
 wants the plan's and the task's ``status`` equal to the stage's value. ``--stage``
 with ``--json`` is a usage error, and so is a stage outside ``STAGES``.
+
+The two closeout row formats (``FORMAT_RULE``): a task with any of the five rows
+``C_ROW_IDS`` is in the ``c5`` format, and any other task is in the ``legacy`` format.
+``closeout_format`` is the one statement of the rule; the closeout validator and the
+stop gate call it. A task that holds C rows together with a legacy closeout row
+(``LEGACY_CLOSEOUT_IDS`` or ``LEGACY_EXTRA_IDS``) is refused with
+``closeout_format_mixed``. The checks read the format first: a ``c5`` task uses the
+pending sets ``C_PENDING_SETS``, a legacy task ``PENDING_SETS``, and a mixed task fails
+``task_rows`` with the refusal.
 """
 
 from __future__ import annotations
@@ -55,7 +64,7 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import NoReturn
 
@@ -86,6 +95,57 @@ PENDING_SETS: dict[str, frozenset[str]] = {
     "structural": frozenset({"H2-4", "H2-5", "COMMIT", "H2-6"}),
     "readiness": frozenset({"H2-5", "COMMIT", "H2-6"}),
     "final": frozenset(),
+}
+
+#: ``FORMAT_RULE``: the five closeout rows of the ``c5`` format, in order.
+C_ROW_IDS: tuple[str, ...] = ("C1", "C2", "C3", "C4", "C5")
+#: ``FORMAT_RULE``: the 21 closeout rows of the ``legacy`` format, in the order of the
+#: legacy block of ``templates/TASK-TEMPLATE.md``.
+LEGACY_CLOSEOUT_IDS: tuple[str, ...] = (
+    "H1-1",
+    "H1-2",
+    "H1-3",
+    "H1-4",
+    "H1-5",
+    "H1-6",
+    "H1-6a",
+    "H1-6b",
+    "H1-7",
+    "H1-7a",
+    "H1-7b",
+    "H2-1",
+    "H2-2",
+    "H2-3",
+    "H2-3a",
+    "H2-3b",
+    "H2-3c",
+    "H2-4",
+    "H2-5",
+    "COMMIT",
+    "H2-6",
+)
+#: The old legacy rows outside the 21 that a ``c5`` task may not hold either: the seal
+#: row of older task files (``FORMAT_RULE``).
+LEGACY_EXTRA_IDS = frozenset({"H2-5a"})
+#: The names ``closeout_format`` returns.
+FORMAT_LEGACY = "legacy"
+FORMAT_C5 = "c5"
+#: The refusal token of a task that holds both row formats.
+FORMAT_MIXED_TOKEN = "closeout_format_mixed"
+#: The ``c5`` row whose ``[x]`` with ``released:done`` is DONE: the land row.
+C_DONE_ROW = C_ROW_IDS[-1]
+
+#: ``C_SETS``: the rows each stage lets stay open in a ``c5`` task (the C form of
+#: ``PENDING_SETS``).
+C_PENDING_SETS: dict[str, frozenset[str]] = {
+    "structural": frozenset({"C3", "C4", "C5"}),
+    "readiness": frozenset({"C4", "C5"}),
+    "final": frozenset(),
+}
+#: The pending sets of each row format: one map for each format.
+PENDING_SETS_BY_FORMAT: dict[str, dict[str, frozenset[str]]] = {
+    FORMAT_LEGACY: PENDING_SETS,
+    FORMAT_C5: C_PENDING_SETS,
 }
 
 #: The plan and task ``status`` each stage expects.
@@ -133,6 +193,76 @@ TOKEN_SPLIT_RE = re.compile(r"[\s,;()]+")
 
 class UsageError(Exception):
     """A usage error: the tool exits 2 and checks nothing."""
+
+
+class CloseoutFormatError(ValueError):
+    """A task holds rows of both closeout formats (``closeout_format_mixed``)."""
+
+
+def closeout_format(row_ids: Iterable[str]) -> str:
+    """Return the closeout row format of a task from its row ids (``FORMAT_RULE``).
+
+    A task with any id of ``C_ROW_IDS`` is ``c5``; any other task is ``legacy``. The body
+    rows (``PC``, the implementation rows, ``FW`` and the others) keep their ids in both
+    formats.
+
+    Args:
+        row_ids: The row ids of the task's tables.
+
+    Returns:
+        ``FORMAT_C5`` or ``FORMAT_LEGACY``.
+
+    Raises:
+        CloseoutFormatError: The task holds C rows together with a legacy closeout row
+            (``LEGACY_CLOSEOUT_IDS`` or ``LEGACY_EXTRA_IDS``). The message starts with
+            ``closeout_format_mixed``.
+    """
+    ids = frozenset(row_ids)
+    c_rows = ids.intersection(C_ROW_IDS)
+    if not c_rows:
+        return FORMAT_LEGACY
+    legacy_rows = ids.intersection(LEGACY_CLOSEOUT_IDS) | (ids & LEGACY_EXTRA_IDS)
+    if legacy_rows:
+        raise CloseoutFormatError(
+            f"{FORMAT_MIXED_TOKEN}: the task holds the C rows {sorted(c_rows)} and the "
+            f"legacy closeout rows {sorted(legacy_rows)}; a task uses one row format"
+        )
+    return FORMAT_C5
+
+
+def pending_set_for(row_format: str, stage: str) -> frozenset[str]:
+    """Return the rows that ``stage`` lets stay open in a task of ``row_format``.
+
+    Raises:
+        KeyError: ``row_format`` or ``stage`` is unknown.
+    """
+    return PENDING_SETS_BY_FORMAT[row_format][stage]
+
+
+def task_row_ids(text: str) -> frozenset[str]:
+    """Return the ids of the task-table rows of ``text``: rows whose last cell is a status.
+
+    The rows are the ones ``check_task_rows`` reads, fenced copies included.
+    """
+    ids: set[str] = set()
+    for line in text.splitlines():
+        cells = table_cells(line)
+        if not cells or len(cells) < 2 or not STATUS_CELL_RE.match(cells[-1]):
+            continue
+        ids.add(row_id(cells[0]))
+    return frozenset(ids)
+
+
+def _format_of_task(text: str) -> tuple[str, str | None]:
+    """Return the row format of a task text and, for a mixed task, the refusal.
+
+    A mixed task has no format of its own; it reads as ``legacy`` and its refusal is
+    the second item, which the caller reports as the ``task_rows`` failure.
+    """
+    try:
+        return closeout_format(task_row_ids(text)), None
+    except CloseoutFormatError as exc:
+        return FORMAT_LEGACY, str(exc)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -417,18 +547,25 @@ def run_checks(tree: Path, plan_dir: Path, stage: str | None = None) -> dict[str
 
     With no ``stage`` these are the six ``CHECK_IDS`` of ``done``; with a stage they
     are ``STAGE_CHECK_IDS``, read against that stage's pending set, gate and status.
+    The task's row format is read first: a ``c5`` task uses ``C_PENDING_SETS``, and a
+    task that holds both formats fails ``task_rows`` with ``closeout_format_mixed``.
     """
     plan = plan_dir.name
     task_text = read_text(plan_dir / "task.md")
     meta = frontmatter(task_text) if task_text is not None else {}
     meus = parse_meus(meta.get("meus")) if task_text is not None else None
     handoffs = tree / HANDOFFS_DIR
-    pending = PENDING_SETS[stage] if stage is not None else frozenset[str]()
+    row_format, mixed = (
+        _format_of_task(task_text) if task_text is not None else (FORMAT_LEGACY, None)
+    )
+    pending = (
+        pending_set_for(row_format, stage) if stage is not None else frozenset[str]()
+    )
     gate = STAGE_GATE[stage] if stage is not None else "released:done"
     results: dict[str, str | None] = {
         "task_rows": "no task.md"
         if task_text is None
-        else check_task_rows(task_text, pending),
+        else mixed or check_task_rows(task_text, pending),
         "stop_gate": "no task.md" if task_text is None else check_stop_gate(meta, gate),
         "approved_verdict": check_review(
             handoffs / f"{plan}-implementation-critical-review.md"

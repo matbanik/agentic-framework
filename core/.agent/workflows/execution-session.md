@@ -118,6 +118,8 @@ Write each session kind at its moment:
 
 Use the same `--session`, `--plan` and `--scope` in all the records of one wait. When you know the holder (a pid, an op or a lane slug), add `--blocker <holder>`. The tools write their own records (`busy_observed`, the land records and the refusals), so do not write those kinds yourself. The command writes the record to the file of `--log`, else to `coordination-events.jsonl` beside the hook log that `{{PROJECT_NAME_UPPER}}_HOOK_LOG` names. With neither, it writes nothing and prints `record_skipped no_destination`. An invalid field gives exit 2 and `record_invalid <field>`, and no record.
 
+The five closeout rows of the `c5` format (`TASK-TEMPLATE.md`) follow the same steps. C1, C2 and C3 write the handoff, the review and the reflection. They need no shared resource, except a junction-file edit on the main tree, which a lane plan writes as an integration request. C4 needs the gate slot and the gate candidate: `quiet_busy` is an ordering wait. C5 needs the land: `land_fail:busy:<pid>`, `op_busy` and `parent_moved` are ordering waits. While C4 or C5 waits, run any other ready row of the plan.
+
 #### Scratch clone (the default route)
 
 The scratch clone is the default route for every session. It replaces the lane start `executor_worktree.py create <slug> --lane-plan <plan dir>`, and no new lane worktree is made. Run `python tools/executor_worktree.py clone <slug>` from the main tree before the first MEU row (the `CL` row). It prints `clone_ready <path> parent=<sha>`. The clone is a shared clone at the current `main`, with a detached `HEAD`, no branch and its own runtime from `.agent/credits/worktree.json`. Edit the files and run the targeted checks only in the clone. After the targeted checks pass, the `AP` row applies the clone diff to the main tree. The full gate of `H1-2` runs on a gate candidate, never in the clone. Run `executor_worktree.py gate-candidate <slug> --packet <batch>` from the main tree. It builds the batch on the current `main` in the candidate folder `{{PROJECT_ROOT}}-wt/.gate-candidates/<slug>`. Run the full phase gate in that candidate folder, once per final candidate; the gate's `gate.json` records the `candidate` keys of the marker `.git/gate-candidate.json`. The review runs on the main tree. The work lands through a `tools/commit_batch.py` packet built against the clone's recorded parent. Run `tools/commit_batch.py` with `--gated <run dir>`, the folder of the candidate's gate run (`--check-gated <run dir> --packet <file>` runs the same check and writes nothing). When the work is in `main`, run `executor_worktree.py remove <clone>` from the main tree. It refuses `worktree_bad:unlanded` while a changed path is not in `main`, unless you give `--discard`. If `tools/commit_batch.py` refuses `parent_moved`, `main` moved after you made the clone: rebuild the clone on the new parent, apply the diff again, and run the targeted checks again before the next packet. On `parent_moved` or `gate_mismatch:parent`, rebuild the clone and the candidate, then gate the candidate again. Do the same when `main` or the candidate changes after a gate.
@@ -151,7 +153,7 @@ Key rules during execution:
   loads that complete set instead of only the latest handoff.
 - **Keep review continuity explicit**: for a given project plan folder, maintain one rolling `-plan-critical-review.md` file for plan review passes and one rolling `-implementation-critical-review.md` file for project-level implementation critique/recheck passes
 - If a new spec gap appears mid-execution, stop coding, return to planning/research, update the plan with the source-backed resolution, and get approval on the revised plan before continuing
-- **Commit only through the `COMMIT` and H2-6 rows** (`TASK-TEMPLATE.md` v2.4): under `commit_exec: true` with a verified `exec_commit` grant, `COMMIT` runs `tools/commit_batch.py` from the H2-5 manifest; otherwise propose conventional commit messages to the human. Never auto-commit outside those rows. Commit messages, run or proposed, must not include AI attribution trailers or generated-by statements such as `Co-Authored-By: Claude`
+- **Commit only through the `COMMIT` and H2-6 rows, or the C5 row in the `c5` format** (`TASK-TEMPLATE.md` v2.4): under `commit_exec: true` with a verified `exec_commit` grant, `COMMIT` runs `tools/commit_batch.py` from the H2-5 manifest (in the `c5` format, C5 runs it from the C4 manifest under the user's standing commit grant or a typed direction); otherwise propose conventional commit messages to the human. Never auto-commit outside those rows. Commit messages, run or proposed, must not include AI attribution trailers or generated-by statements such as `Co-Authored-By: Claude`
 - **Recite remaining work (anti-drift, Manus pattern):** after each MEU handoff AND at the start of the closeout (Step 5), re-read `task.md` and restate the still-unchecked (`[ ]`/`[/]`) rows in one line before starting the next item. This pushes the live task state into recent attention so the closeout list does not drift out of context as tool output accumulates.
 
 ### 4b. Pre-Handoff Self-Review Protocol
@@ -164,36 +166,43 @@ Before declaring any MEU "ready for review" or writing completion claims in the 
    - For each AC marked "met", `rg` the actual code for the specific behavior. Quote file:line.
    - If the handoff says "all N ACs covered", verify every single one against file state — not memory.
    - If the residual risk section acknowledges known gaps, the conclusion MUST NOT say "implementation complete."
+   - Home in the `c5` format (`TASK-TEMPLATE.md`, sweep S-1): C1 runs it before the handoff is complete, and C2 runs it again after each correction.
 
 2. **Evidence Freshness — MUST BE LAST** (Pattern: evidence staleness, 6/7 reviews)
    - This step must be the LAST action before submitting the handoff. Running it before fix-generalization or cross-doc sweeps creates the staleness it aims to prevent.
    - Re-run ALL validation commands (`pytest`, `pyright`, `ruff`, `eslint`, `vitest`) _after_ all other self-review fixes are applied.
    - **Evidence Command Manifest**: Record the EXACT commands used (verbatim, including all flags and scope), not just results. Reject evidence from cached/partial runs (`--lf`, `-k`, unit-only markers when integration should also run).
    - Paste the fresh output counts into the handoff. Counts from earlier in the session are stale.
+   - Home in the `c5` format (`TASK-TEMPLATE.md`, sweep S-2): C4 runs it last, on the gate candidate.
 
 3. **Fix-General-Not-Specific** (Pattern: fix-specific-not-general, meta-pattern)
    - When fixing any finding, categorize it (e.g., "missing error mapping", "stale evidence count").
    - Run `rg` for the same pattern across all similar files/routes/modules.
    - Document: "Checked N similar locations, found M additional instances, fixed all."
+   - Home in the `c5` format (`TASK-TEMPLATE.md`, sweep S-4): C2 runs it after each correction, and the C1 handoff holds its one worker line.
 
 4. **Error Mapping Sweep** (Pattern: error mapping gaps, 3/7 reviews)
    - For API routes: verify every write-adjacent route maps `NotFoundError → 404`, `BusinessRuleError → 409`, `ValueError → 422`.
    - For MCP tools: verify every handler maps domain exceptions to proper MCP error responses.
+   - Home in the `c5` format (`TASK-TEMPLATE.md`, sweep S-5): C2 runs it after each correction, and the C1 handoff holds its one worker line.
 
 5. **Cross-Reference Sweep** (Pattern: canonical doc contradiction, 3/7 reviews)
    - If you changed an architectural pattern (e.g., token model, auth flow, DI wiring), use the canonical exact-evidence search receipt across `docs/build-plan/`, `docs/execution/`, and `.agent/`.
    - All references must agree with the new pattern. Update any that don't.
+   - Home in the `c5` format (`TASK-TEMPLATE.md`, sweep S-7): C2 runs it after each correction, and the C1 handoff holds its one worker line.
 
 6. **Project Artifact Completeness** (Pattern: artifact incompleteness, 6/7 reviews)
    - Verify `task.md` items match actual completion state.
    - Verify the SSOT drift check passes by routing the `tools/meu_status.py render --check` argv through the canonical exact-receipt form.
    - Do NOT create reflection/metrics artifacts until AFTER validation completes.
+   - Home in the `c5` format (`TASK-TEMPLATE.md`, sweep S-8): C1 runs it on the handoff, and C5 runs it again before the finalize packet.
 
 7. **Pre-Completion Sweep** (Pattern: count-bearing string drift, meta-review RULE-2)
    - Search all count-bearing strings (test counts, "passing", "FAIL_TO_PASS") across ALL touched handoffs/docs using an exact unfiltered receipt.
    - Cross-check every file listed in the handoff evidence table exists on disk: `Test-Path <path>` for each.
    - Run `pre-handoff-review` SKILL (`.agent/skills/pre-handoff-review/SKILL.md`) — 10-pattern self-check.
    - Only after all three sub-steps pass: mark complete and set `corrections_applied`.
+   - Home in the `c5` format (`TASK-TEMPLATE.md`, sweep S-3): C1 runs it before the handoff is complete.
 
 > [!IMPORTANT]
 > **Compact at the MEU boundary (after the handoff is on disk).** Once this MEU's handoff is written and the self-review above passes — and *only* then — compact the transcript via your harness's `context_compaction` capability (`.agent/docs/harness-profiles.md`) before starting the next MEU. The handoff + `task.md` ARE the durable state, so compaction loses nothing that matters: **compaction is lossy, files are not.** Compact proactively here while headroom remains (good summary) rather than letting auto-compaction fire at the limit (degraded summary). Re-read `task.md` afterward before acting. If `context_compaction` is `none`, skip. See [`.agent/docs/context-compression.md`](../docs/context-compression.md) §Context Compaction.
