@@ -10,13 +10,35 @@ Skips resolved issues.
 from __future__ import annotations
 
 from datetime import date, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from tools.issue_triage.model import DEFAULT_SSOT_PATH, load
 
 # Issues older than this threshold are flagged as stale
 STALE_THRESHOLD_DAYS = 30
+
+
+def _is_path_like(value: str) -> bool:
+    """Return True when a resolution_path value names a file path, not prose.
+
+    TRIAGE-VERIFY-PROSE-RESOLUTION-PATH: many issues hold a prose plan in
+    resolution_path, so only a path-like value gets the file-existence check.
+    After stripping, the value is path-like when it is non-empty, holds no
+    whitespace and no URL scheme separator, and either holds a path
+    separator (``/`` or ``\\``) or ends in a file suffix (``README.md``).
+
+    Args:
+        value: The raw resolution_path string from an issue.
+
+    Returns:
+        True for a path-like value, False for empty text, prose, a URL or
+        a bare word such as ``MEU-123``.
+    """
+    s = value.strip()
+    if not s or any(ch.isspace() for ch in s) or "://" in s:
+        return False
+    return "/" in s or "\\" in s or PurePosixPath(s).suffix != ""
 
 
 def verify_issues(
@@ -166,7 +188,7 @@ def verify_deep(
     """Deep verification of all non-resolved issues.
 
     Performs codebase-level checks beyond staleness:
-    - AC-1: File-existence check for resolution_path / notes references
+    - AC-1: File-existence check for a path-like resolution_path (prose skipped)
     - AC-2: (grep-for-fix is best-effort; skipped when root_cause empty)
     - AC-3: Test-coverage check (issue ID in tests/)
     - AC-5: All findings include structured evidence
@@ -189,9 +211,10 @@ def verify_deep(
 
         issue_id = issue.get("id", "unknown")
 
-        # AC-1: Check file references in resolution_path
+        # AC-1: Check a path-like resolution_path (prose values are skipped)
         resolution_path = issue.get("resolution_path")
-        if resolution_path and isinstance(resolution_path, str):
+        if isinstance(resolution_path, str) and _is_path_like(resolution_path):
+            resolution_path = resolution_path.strip()
             full_path = root / resolution_path
             if not full_path.exists():
                 findings.append(

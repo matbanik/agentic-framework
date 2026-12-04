@@ -48,6 +48,12 @@ EXCLUDED_DIRS = frozenset(
         ".agent",
         ".hypothesis",
         ".kilo",
+        # DISCOVER-SCANS-IGNORED-TREES: untracked build, tool and research trees.
+        ".venv-build",
+        ".serena",
+        "_inspiration",
+        ".tmp",
+        "out",
     }
 )
 
@@ -96,6 +102,8 @@ BINARY_EXTENSIONS = frozenset(
         ".wasm",
         ".map",
         ".lock",
+        # DISCOVER-SCANS-IGNORED-TREES: pickled binary data.
+        ".pkl",
     }
 )
 
