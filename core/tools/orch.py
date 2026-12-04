@@ -15,8 +15,13 @@ candidate and the commit; ``report`` writes the pilot report. Each action takes 
 ``--key`` (one action per key) and a ``--rev`` (a stale rev refuses) and appends one
 line to the actions log of the git common dir.
 
-The read verbs (``eligible``, ``simulate``, ``facts``, ``report``) change nothing but
-the report file. ``start`` and ``land`` start a process only through the seam of
+``charter check`` verifies a campaign charter (MEU-929, ``orch_charter.py``) and
+prints its limits. ``eligible --charter`` runs the same check first and takes the
+review cap from the charter. A refused charter prints ``charter_bad:<reason>`` or
+``charter_widens:<key>``, lists no session and exits 2.
+
+The read verbs (``eligible``, ``simulate``, ``facts``, ``report``, ``charter``) change
+nothing but the report file. ``start`` and ``land`` start a process only through the seam of
 ``result_snapshot.py`` (``run_tool``, bound here as ``_invoke``): this file imports no
 process module and calls no process function (AC-925.7, AC-951.4). It never commits
 on its own account, never reviews, never rules and never pushes; a land commit goes
@@ -84,7 +89,7 @@ WORKER_TIMEOUT_SEC = 43200
 WEIGHTS: dict[str, float] = dict(
     zip(lanes.SIZE_VALUES, (1.0, 1.5, 2.0, 2.5, 3.0), strict=True)
 )
-REVIEW_CAP = 3
+REVIEW_CAP = 14
 PLAN_COMMIT_CAP = 1
 # NEEDS_RULE (AC-961.3): VM_CAP counts the running sessions that need the item
 # ``vm``, and E2E_CAP counts the running sessions that need the item ``display``.
@@ -110,7 +115,6 @@ WINDOW = "concurrent"
 EXIT_OK = 0
 EXIT_REFUSED = lanes.EXIT_REFUSED
 EXIT_USAGE = 2
-
 #: The limits that ``charter check`` prints, in this order.
 CHARTER_LIMITS = (
     "max_claude_workers",
@@ -1367,6 +1371,11 @@ def _record(name: str, configured: int | None, observed: int) -> dict[str, Any]:
     }
 
 
+def review_limit(charter: orch_charter.CharterLimits | None) -> int:
+    """The review cap: ``max_codex_reviews`` of a verified charter, else ``REVIEW_CAP``."""
+    return REVIEW_CAP if charter is None else charter.max_codex_reviews
+
+
 def eligible(
     lane_list: Sequence[str],
     sessions: Mapping[str, Session],
@@ -1379,6 +1388,7 @@ def eligible(
     reviews_running: int = 0,
     plan_commits_running: int = 0,
     ignorecase: bool = False,
+    charter: orch_charter.CharterLimits | None = None,
 ) -> dict[str, Any]:
     """The sessions that can start now, and the reasons of each one that cannot.
 
@@ -1468,7 +1478,7 @@ def eligible(
         busy_lanes = {sessions[sid].lane for sid in running}
         trees_record = _record("trees", len(lane_list), len(busy_lanes))
     resources = {
-        "reviews": _record("reviews", REVIEW_CAP, reviews_running),
+        "reviews": _record("reviews", review_limit(charter), reviews_running),
         "plan_commits": _record("plan_commits", PLAN_COMMIT_CAP, plan_commits_running),
         "workers": _record("workers", workers, len(running)),
         "vm": _record("vm", VM_CAP, sum(1 for sid in running if sessions[sid].vm)),
@@ -5091,6 +5101,114 @@ def _add_pilot_verbs(sub: Any) -> None:
     report.add_argument("--repo", default=".", help="the top of the main worktree")
 
 
+def _add_charter_verb(sub: Any) -> None:
+    """Add the MEU-929 verb ``charter check``."""
+    charter = sub.add_parser("charter", help="verify a campaign charter")
+    actions = charter.add_subparsers(dest="action", required=True)
+    check = actions.add_parser(
+        "check", help="verify the charter and its typed line, and print the limits"
+    )
+    check.add_argument("charter", metavar="FILE", help="relative to --repo")
+    check.add_argument("--session", required=True, help="the transcript session")
+    check.add_argument("--message", required=True, help="the uuid of the typed line")
+    check.add_argument("--repo", default=".", help="the top of the main worktree")
+
+
+#: ``ENGINE_VERBS`` (MEU-931): ``tools/orch_tick.py`` runs each one.
+ENGINE_VERBS = (
+    "job-start",
+    "note",
+    "job-stop",
+    "campaign-start",
+    "status",
+    "digest",
+    "review",
+    "pause",
+    "resume",
+    "campaign-stop",
+    "tick",
+)
+#: ``REFUSED_VERBS`` (AC-27.C4): the engine has no verb that publishes, reviews or rules.
+ENGINE_REFUSED = ("push", "merge", "tag", "release", "deploy", "verdict", "rule-tier-c")
+
+
+def _engine_common(parser: Any, *, campaign: bool = True, keyed: bool = True) -> None:
+    """The store, the repository, the campaign and the action key of an engine verb."""
+    parser.add_argument("--db", required=True, help="the credits store")
+    parser.add_argument("--repo", default=".", help="the top of the main worktree")
+    if campaign:
+        parser.add_argument("--campaign", required=True)
+    if keyed:
+        parser.add_argument(
+            "--key", type=_key_arg, required=True, help="the action key"
+        )
+
+
+def _add_engine_verbs(sub: Any) -> None:
+    """Add the MEU-931 engine verbs (``ENGINE_VERBS``)."""
+    start = sub.add_parser("job-start", help="admit one job and issue its capability")
+    _engine_common(start)
+    start.add_argument("--rev", type=_rev_arg, required=True, help="the status rev")
+    start.add_argument("--session", required=True)
+    start.add_argument(
+        "--kind", required=True, help="the job kind, such as plan or exec"
+    )
+    start.add_argument(
+        "--plan", required=True, help="the plan folder, relative to --repo"
+    )
+    start.add_argument("--base", required=True, help="the base commit")
+    start.add_argument("--claims", required=True, help="a JSON list of paths")
+    start.add_argument("--inputs", default="[]", help="a JSON list of paths")
+    note = sub.add_parser("note", help="add one note to the campaign")
+    _engine_common(note)
+    note.add_argument("--rev", type=_rev_arg, required=True, help="the status rev")
+    note.add_argument("--session", required=True)
+    note.add_argument(
+        "--kind", required=True, choices=("ki", "park", "decision_request")
+    )
+    note.add_argument("--text", required=True, help="one line")
+    stop = sub.add_parser("job-stop", help="revoke the capability of one job")
+    _engine_common(stop, campaign=False)
+    stop.add_argument("--rev", type=_rev_arg, required=True, help="the status rev")
+    stop.add_argument("--job", required=True)
+    camp = sub.add_parser("campaign-start", help="open a campaign from its charter")
+    _engine_common(camp, campaign=False)
+    camp.add_argument("--charter", required=True, metavar="FILE")
+    camp.add_argument("--session", required=True, help="the transcript session")
+    camp.add_argument("--message", required=True, help="the uuid of the typed line")
+    status = sub.add_parser("status", help="the campaign state and its rev")
+    _engine_common(status, keyed=False)
+    status.add_argument("--json", action="store_true", help="print one JSON object")
+    digest = sub.add_parser("digest", help="the ledger digest of a campaign")
+    _engine_common(digest, keyed=False)
+    review = sub.add_parser("review", help="record the typed answer of a session")
+    _engine_common(review, campaign=False, keyed=False)
+    review.add_argument("--session", required=True)
+    review.add_argument("--message", required=True, help="the uuid of the typed line")
+    for name, text in (
+        ("pause", "pause the starts of a campaign"),
+        ("resume", "resume the starts of a campaign"),
+        ("campaign-stop", "close a campaign"),
+    ):
+        verb = sub.add_parser(name, help=text)
+        _engine_common(verb)
+        verb.add_argument("--rev", type=_rev_arg, required=True, help="the status rev")
+    tick = sub.add_parser("tick", help="run the engine: one tick or a loop")
+    mode = tick.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--once", action="store_true")
+    mode.add_argument("--loop", action="store_true")
+    tick.add_argument(
+        "--db", default=None, help="the credits store (default: production)"
+    )
+    tick.add_argument("--repo", default=".", help="the top of the main worktree")
+
+
+def _run_engine(args: argparse.Namespace) -> int:
+    """Run one engine verb through ``tools/orch_tick.py`` (imported on first use)."""
+    name = f"{__package__}.orch_tick" if __package__ else "orch_tick"
+    return int(importlib.import_module(name).run_verb(args))
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orch.py",
@@ -5123,6 +5241,11 @@ def _parser() -> argparse.ArgumentParser:
     elig.add_argument("--reviews-running", type=_count, default=0)
     elig.add_argument("--plan-commits-running", type=_count, default=0)
     elig.add_argument("--json", action="store_true", help="print one JSON object")
+    elig.add_argument(
+        "--charter", metavar="FILE", help="a campaign charter, relative to --repo"
+    )
+    elig.add_argument("--session", help="the transcript session of the typed line")
+    elig.add_argument("--message", help="the uuid of the typed line of the charter")
     sim = sub.add_parser(
         "simulate", help="replay the greedy lane schedule and print the makespan"
     )
@@ -5141,6 +5264,8 @@ def _parser() -> argparse.ArgumentParser:
     sim.add_argument("--trees", choices=TREES, default="lanes")
     sim.add_argument("--json", action="store_true", help="print one JSON object")
     _add_pilot_verbs(sub)
+    _add_charter_verb(sub)
+    _add_engine_verbs(sub)
     return parser
 
 
@@ -5188,7 +5313,19 @@ def _run_charter(args: argparse.Namespace) -> int:
 
 
 def _run_eligible(args: argparse.Namespace) -> dict[str, Any]:
-    """The ``eligible`` result of the parsed arguments."""
+    """The ``eligible`` result of the parsed arguments.
+
+    Raises:
+        _UsageRefusal: ``charter_flags`` unless ``--charter``, ``--session`` and
+            ``--message`` come together.
+        _CharterRefusal: a refused charter; no grouping is read then.
+    """
+    flags = [args.charter, args.session, args.message]
+    if any(flag is not None for flag in flags) and None in flags:
+        raise _UsageRefusal(
+            "charter_flags", "give --charter, --session and --message together"
+        )
+    charter = _checked_charter(args) if args.charter is not None else None
     lane_list, sessions, files = _read_groupings([Path(item) for item in args.grouping])
     statuses = _progress(files)
     repo = Path(args.repo).resolve()
@@ -5206,6 +5343,7 @@ def _run_eligible(args: argparse.Namespace) -> dict[str, Any]:
         reviews_running=args.reviews_running,
         plan_commits_running=args.plan_commits_running,
         ignorecase=_ignorecase(repo),
+        charter=charter,
     )
 
 
@@ -5262,10 +5400,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     A refused charter is an argument error.
     """
+    words = list(argv) if argv is not None else sys.argv[1:]
+    if words and words[0] in ENGINE_REFUSED:
+        print(f"refused:{words[0]}")
+        return EXIT_REFUSED
     try:
-        args = _parser().parse_args(list(argv) if argv is not None else None)
+        args = _parser().parse_args(words)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE
+    if args.verb in ENGINE_VERBS:
+        return _run_engine(args)
     pilot = _PILOT_RUNNERS.get(args.verb)
     try:
         if pilot is not None:

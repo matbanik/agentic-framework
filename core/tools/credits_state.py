@@ -60,12 +60,12 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn, Protocol, cast
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 13
 
 EXIT_OK = 0
 EXIT_CHECK_FAILED = 1
@@ -310,7 +310,7 @@ GIT_TIMEOUT_S = 300
 
 # The subscription quota governor.
 START_WINDOW = 3
-# The cap of the window; tools/orch_quota.py and the admit use the same value.
+# The cap while no campaign is open; an open campaign sets its own (MEU-930).
 DEFAULT_MAX_CLAUDE_WORKERS = 4
 CLEAN_ENDS_PER_STEP = 10
 RESUME_DELAY_S = 300
@@ -766,6 +766,147 @@ SCHEMA_V11: tuple[str, ...] = (
     " kind TEXT NOT NULL, run_id TEXT, segment_id TEXT, resets_at_utc TEXT, detail TEXT)",
 )
 
+# The campaign state and the decision ledger (AO3 MEU-930). ``tools/orch_store.py`` writes it.
+SCHEMA_V12: tuple[str, ...] = (
+    """CREATE TABLE campaigns (
+        id TEXT PRIMARY KEY,
+        charter_path TEXT NOT NULL,
+        charter_sha256 TEXT NOT NULL,
+        authority_uuid TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+        max_claude_workers INTEGER NOT NULL,
+        max_codex_reviews INTEGER NOT NULL,
+        restarts_per_hour INTEGER NOT NULL,
+        resume_after_usage_limit INTEGER NOT NULL
+            CHECK (resume_after_usage_limit IN (0, 1)),
+        tier_b TEXT NOT NULL,
+        expires TEXT NOT NULL,
+        opened_at TEXT NOT NULL,
+        closed_at TEXT
+    )""",
+    """CREATE TABLE ledger (
+        id TEXT PRIMARY KEY,
+        campaign TEXT NOT NULL REFERENCES campaigns (id),
+        session TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        tier TEXT NOT NULL,
+        m_class TEXT NOT NULL,
+        question TEXT NOT NULL,
+        options TEXT NOT NULL,
+        chosen TEXT NOT NULL,
+        tldr TEXT NOT NULL,
+        evidence TEXT NOT NULL,
+        precedents TEXT NOT NULL,
+        research TEXT NOT NULL,
+        jury TEXT NOT NULL,
+        reversal_cost TEXT NOT NULL,
+        dependents TEXT NOT NULL,
+        commits TEXT NOT NULL,
+        status TEXT NOT NULL,
+        review_by TEXT,
+        revisit_if TEXT,
+        human_message_reference TEXT
+    )""",
+    """CREATE TABLE campaign_sessions (
+        campaign TEXT NOT NULL REFERENCES campaigns (id),
+        session TEXT NOT NULL,
+        state TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('planned', 'rework')),
+        authority_uuid TEXT,
+        ledger_id TEXT REFERENCES ledger (id),
+        PRIMARY KEY (campaign, session)
+    )""",
+    """CREATE TABLE jobs (
+        op TEXT PRIMARY KEY,
+        campaign TEXT NOT NULL REFERENCES campaigns (id),
+        session TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('starting', 'running', 'ended')),
+        run_id TEXT,
+        exit INTEGER,
+        starting_at TEXT NOT NULL,
+        running_at TEXT,
+        ended_at TEXT
+    )""",
+    """CREATE TABLE jury_votes (
+        ledger_id TEXT NOT NULL REFERENCES ledger (id),
+        member TEXT NOT NULL,
+        vote TEXT NOT NULL,
+        blind INTEGER NOT NULL CHECK (blind IN (0, 1)),
+        at TEXT NOT NULL
+    )""",
+    """CREATE TABLE land_queue (
+        id INTEGER PRIMARY KEY,
+        campaign TEXT NOT NULL REFERENCES campaigns (id),
+        session TEXT NOT NULL,
+        journal_run TEXT NOT NULL,
+        journal_dir TEXT NOT NULL,
+        state TEXT NOT NULL
+            CHECK (state IN ('queued', 'landing', 'landed', 'parked', 'abandoned')),
+        op TEXT NOT NULL UNIQUE,
+        at TEXT NOT NULL
+    )""",
+    # One row for each write: a repeated op returns its output and changes nothing.
+    "CREATE TABLE orch_ops (op TEXT PRIMARY KEY, digest TEXT NOT NULL, output TEXT NOT NULL)",
+)
+
+# The tick engine (AO4 MEU-931): the job rebuild with the ``unknown`` state, the attempt, the
+# beat, the manifest and the claims; the engine lease, the job capabilities, the manifests and
+# the pause flag of a campaign. ``tools/orch_store.py`` writes it.
+SCHEMA_V13: tuple[str, ...] = (
+    """CREATE TABLE jobs_v13 (
+        op TEXT PRIMARY KEY,
+        campaign TEXT NOT NULL REFERENCES campaigns (id),
+        session TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL
+            CHECK (state IN ('starting', 'running', 'unknown', 'ended')),
+        run_id TEXT,
+        exit INTEGER,
+        starting_at TEXT NOT NULL,
+        running_at TEXT,
+        ended_at TEXT,
+        attempt INTEGER NOT NULL DEFAULT 0,
+        beat_at TEXT,
+        manifest_sha256 TEXT,
+        claims_json TEXT NOT NULL DEFAULT '[]'
+    )""",
+    "INSERT INTO jobs_v13 (op, campaign, session, kind, state, run_id, exit, starting_at,"
+    " running_at, ended_at) SELECT op, campaign, session, kind, state, run_id, exit,"
+    " starting_at, running_at, ended_at FROM jobs",
+    "DROP TABLE jobs",
+    "ALTER TABLE jobs_v13 RENAME TO jobs",
+    """CREATE TABLE engine_lease (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        holder TEXT NOT NULL,
+        pid INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        boot_id TEXT NOT NULL,
+        taken_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE job_capabilities (
+        id TEXT PRIMARY KEY,
+        job TEXT NOT NULL,
+        issuer TEXT NOT NULL,
+        base TEXT NOT NULL,
+        plan_sha256 TEXT NOT NULL,
+        policy_digest TEXT NOT NULL,
+        authority_ref TEXT NOT NULL,
+        scope_json TEXT NOT NULL,
+        ops_json TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        state TEXT NOT NULL
+            CHECK (state IN ('issued', 'revoked', 'consumed', 'expired'))
+    )""",
+    """CREATE TABLE job_manifests (
+        sha256 TEXT PRIMARY KEY,
+        job TEXT NOT NULL,
+        body_json TEXT NOT NULL
+    )""",
+    "ALTER TABLE campaigns ADD COLUMN paused INTEGER NOT NULL DEFAULT 0"
+    " CHECK (paused IN (0, 1))",
+)
+
 # The statements that bring a store from version n - 1 to version n.
 SCHEMA_STEPS: dict[int, tuple[str, ...]] = {
     1: SCHEMA_V1,
@@ -779,6 +920,8 @@ SCHEMA_STEPS: dict[int, tuple[str, ...]] = {
     9: SCHEMA_V9,
     10: SCHEMA_V10,
     11: SCHEMA_V11,
+    12: SCHEMA_V12,
+    13: SCHEMA_V13,
 }
 
 
@@ -2544,6 +2687,7 @@ class QuotaReplay:
         default_factory=list[tuple[datetime, str | None]]
     )
     breaker: dict[str, Any] | None = None
+    restart_limit: Callable[[datetime], int] | None = None
 
     def clean_end(self) -> None:
         """Count one clean end; each ``CLEAN_ENDS_PER_STEP`` of them add one, up to the cap."""
@@ -2576,12 +2720,20 @@ class QuotaReplay:
                 limit.ends_at = moment
 
     def resume_started(self, event: dict[str, Any], moment: datetime) -> None:
-        """Count one restart; the third one in the window opens the breaker."""
+        """Count one restart; the last one that the limit permits opens the breaker.
+
+        The limit is the one at the time of the restart, so a campaign that opens or closes
+        later does not change an earlier decision.
+        """
         self.restarts.append((moment, event["run_id"]))
-        last = self.restarts[-BREAKER_RESTARTS:]
+        limit = BREAKER_RESTARTS
+        if self.restart_limit is not None:
+            # A limit of 0 opens at the first restart, as a limit of 1 does.
+            limit = max(1, self.restart_limit(moment))
+        last = self.restarts[-limit:]
         if (
             self.breaker is None
-            and len(last) == BREAKER_RESTARTS
+            and len(last) == limit
             and moment - last[0][0] <= timedelta(seconds=BREAKER_WINDOW_S)
         ):
             self.breaker = {
@@ -2597,15 +2749,21 @@ class QuotaReplay:
 
 
 def quota_state(
-    events: Sequence[dict[str, Any]], now: datetime, cap: int
+    events: Sequence[dict[str, Any]],
+    now: datetime,
+    cap: int,
+    restart_limit: Callable[[datetime], int] | None = None,
 ) -> dict[str, Any]:
     """Compute the quota state from the event log: the window, the limit and the breaker.
 
     The same log gives the same state, so a restart loses nothing. ``limited`` ends at the reset
     time plus ``RESUME_DELAY_S``, or at a good probe after the limit. The breaker opens at the
-    third restart in ``BREAKER_WINDOW_S`` and closes at a ``breaker_reset``.
+    third restart in ``BREAKER_WINDOW_S`` and closes at a ``breaker_reset``. ``restart_limit``
+    gives another number of restarts for a time (the open campaigns, MEU-930).
     """
-    replay = QuotaReplay(cap=cap, window=min(START_WINDOW, cap))
+    replay = QuotaReplay(
+        cap=cap, window=min(START_WINDOW, cap), restart_limit=restart_limit
+    )
     for event in events:
         kind = event["kind"]
         moment = parse_utc(str(event["at_utc"]))
@@ -2664,9 +2822,94 @@ def add_quota_event(
     return int(cursor.lastrowid or 0)
 
 
+@dataclass(frozen=True)
+class CampaignLimits:
+    """The limits in force: the least of the open campaigns, else the defaults.
+
+    ``max_codex_reviews`` is None while no campaign is open; the review cap of the
+    orchestrator applies then.
+    """
+
+    open_campaigns: int
+    max_claude_workers: int
+    max_codex_reviews: int | None
+    restarts_per_hour: int
+
+
+def campaign_limits(tx: Tx) -> CampaignLimits:
+    """The limits of the campaigns that are open now (MEU-930)."""
+    row = tx.row(
+        "SELECT COUNT(*) AS n, MIN(max_claude_workers) AS workers,"
+        " MIN(max_codex_reviews) AS reviews, MIN(restarts_per_hour) AS restarts"
+        " FROM campaigns WHERE state = 'open'"
+    )
+    if row is None or int(row["n"]) == 0:
+        return CampaignLimits(0, DEFAULT_MAX_CLAUDE_WORKERS, None, BREAKER_RESTARTS)
+    return CampaignLimits(
+        int(row["n"]), int(row["workers"]), int(row["reviews"]), int(row["restarts"])
+    )
+
+
+def restart_limits(tx: Tx) -> Callable[[datetime], int]:
+    """The restart limit for a time: the least of the campaigns that were open then."""
+    spans = [
+        (
+            parse_utc(str(row["opened_at"])),
+            None if row["closed_at"] is None else parse_utc(str(row["closed_at"])),
+            int(row["restarts_per_hour"]),
+        )
+        for row in tx.rows(
+            "SELECT opened_at, closed_at, restarts_per_hour FROM campaigns"
+        )
+    ]
+
+    def limit_at(moment: datetime) -> int:
+        return min(
+            (
+                limit
+                for opened, closed, limit in spans
+                if opened <= moment and (closed is None or moment < closed)
+            ),
+            default=BREAKER_RESTARTS,
+        )
+
+    return limit_at
+
+
 def current_quota(tx: Tx) -> dict[str, Any]:
-    """The quota state at the time of this transaction."""
-    return quota_state(quota_events(tx), tx.ctx.now, DEFAULT_MAX_CLAUDE_WORKERS)
+    """The quota state at the time of this transaction, under the open campaigns."""
+    return quota_state(
+        quota_events(tx),
+        tx.ctx.now,
+        campaign_limits(tx).max_claude_workers,
+        restart_limits(tx),
+    )
+
+
+def recent_restarts(tx: Tx) -> int:
+    """The restarts in the breaker window since the last ``breaker_reset``."""
+    row = tx.row(
+        "SELECT MAX(seq) AS seq FROM quota_events WHERE kind = 'breaker_reset'"
+    )
+    since = 0 if row is None or row["seq"] is None else int(row["seq"])
+    oldest = tx.ctx.now - timedelta(seconds=BREAKER_WINDOW_S)
+    return sum(
+        parse_utc(str(found["at_utc"])) >= oldest
+        for found in tx.rows(
+            "SELECT at_utc FROM quota_events WHERE kind = 'resume_started' AND seq > ?",
+            (since,),
+        )
+    )
+
+
+def restart_facts(limit: int, observed: int) -> dict[str, Any]:
+    """The limit facts of a refusal for the restarts."""
+    return {
+        "limit_name": "restarts_per_hour",
+        "configured_value": limit,
+        "observed_value": observed,
+        "window": f"{BREAKER_WINDOW_S} s",
+    }
 
 
 def launch_auth(doc: dict[str, Any]) -> str:
@@ -2696,17 +2939,23 @@ def open_subscription_segments(tx: Tx) -> int:
     return sum(run_route(row) == "subscription" for row in rows)
 
 
-def quota_refusal(tx: Tx) -> tuple[str, dict[str, Any]] | None:
-    """The reason that the quota refuses a subscription segment now, and its limit facts."""
+def quota_refusal(tx: Tx, *, resume: bool = False) -> tuple[str, dict[str, Any]] | None:
+    """The reason that the quota refuses a subscription segment now, and its limit facts.
+
+    A resume is also refused when the restarts of the window already meet the limit of the
+    open campaigns: a limit of 0, or a campaign that opened after the restarts. The default
+    limit needs no such check, because the breaker is open then.
+    """
     state = current_quota(tx)
     if state["breaker"]["open"]:
-        facts = {
-            "limit_name": "restarts_per_hour",
-            "configured_value": BREAKER_RESTARTS,
-            "observed_value": len(state["breaker"]["cause"]),
-            "window": f"{BREAKER_WINDOW_S} s",
-        }
-        return "breaker_open", facts
+        # The number of the causes is the limit that opened the breaker.
+        cause = len(state["breaker"]["cause"])
+        return "breaker_open", restart_facts(cause, cause)
+    limits = campaign_limits(tx)
+    if resume and limits.open_campaigns:
+        restarts = recent_restarts(tx)
+        if restarts >= limits.restarts_per_hour:
+            return "breaker_open", restart_facts(limits.restarts_per_hour, restarts)
     if state["limited"]:
         resets = state["resets_at_utc"]
         waited = (
@@ -2727,14 +2976,16 @@ def quota_refusal(tx: Tx) -> tuple[str, dict[str, Any]] | None:
             "limit_name": "max_claude_workers",
             "configured_value": state["window"],
             "observed_value": held,
-            "window": "now",
+            "window": "open campaigns"
+            if limits.open_campaigns and state["window"] == limits.max_claude_workers
+            else "now",
         }
         return "at_capacity", facts
     return None
 
 
 def record_restart(tx: Tx, run_id: str, segment_id: str) -> None:
-    """Record an admitted resume; the third one in the window also records the open breaker."""
+    """Record an admitted resume; the one that opens the breaker records that also."""
     add_quota_event(tx, "resume_started", run_id, segment_id)
     breaker = current_quota(tx)["breaker"]
     if breaker["open"]:
@@ -2814,6 +3065,7 @@ def verb_quota_view(tx: Tx) -> Outcome:
             "now_utc": tx.ctx.now_utc,
             "events": quota_events(tx),
             "state": state,
+            "campaign_limits": asdict(campaign_limits(tx)),
             "open_segments": open_subscription_segments(tx),
             "limit_segments": limit_segments,
             "parked_starts": parked,
@@ -2950,7 +3202,7 @@ def verb_admit(
     subscription = launch_auth(doc) == "subscription"
     quota_facts: dict[str, Any] | None = None
     if reason is None and subscription:
-        refused = quota_refusal(tx)
+        refused = quota_refusal(tx, resume=resume)
         if refused is not None:
             reason, quota_facts = refused
 

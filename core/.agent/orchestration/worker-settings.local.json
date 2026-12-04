@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR}/.agent/orchestration/ask_deny_hook.py\""
+          }
+        ]
+      }
+    ]
+  },
+  "env": {}
+}

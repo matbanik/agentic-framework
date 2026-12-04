@@ -108,19 +108,23 @@ GUIDE_NUMBERS = {
     "borrow": (["--order", "guide", "--borrow", "RX"], 45.0),
     "k2": (["--order", "guide", "--executors", "2"], 31.0),
 }
-CAPS_NOT_MODELED = ["reviews:3", "plan_commits:1"]
+CAPS_NOT_MODELED = ["reviews:14", "plan_commits:1"]
 RESOURCE_NAMES = {"reviews", "plan_commits", "workers", "vm", "e2e", "trees"}
 RECORD_KEYS = {"limit_name", "configured_value", "observed_value", "window", "free"}
+#: AO4 EA-19 (ruling AO4-PIN-SUPERSEDE): push, merge, tag, release, deploy and verdict move to
+#: ENGINE_REFUSED_VERBS (AO4 REFUSED_VERBS, AC-27.C4); these three stay no verb.
 REFUSED_VERBS = (
+    "commit",
+    "approve",
+    "rule",
+)
+ENGINE_REFUSED_VERBS = (
     "push",
     "merge",
     "tag",
     "release",
     "deploy",
-    "commit",
     "verdict",
-    "approve",
-    "rule",
 )
 FORBIDDEN_IMPORTS = (
     "anthropic",
@@ -838,7 +842,7 @@ def test_ac_925_3_resources_record_fields(
         [_block_lines("A1", vm=True), _block_lines("A2", tier=2)],
         {"A1": "in-progress", "A2": "pending"},
     )
-    full = _eligible(capsys, repo, [grouping], "--reviews-running", "3")
+    full = _eligible(capsys, repo, [grouping], "--reviews-running", "14")
     resources = full["resources"]
     assert set(resources) == RESOURCE_NAMES
     for name, record in resources.items():
@@ -847,8 +851,8 @@ def test_ac_925_3_resources_record_fields(
         assert record["window"] == "concurrent"
     assert resources["reviews"] == {
         "limit_name": "reviews",
-        "configured_value": 3,
-        "observed_value": 3,
+        "configured_value": 14,
+        "observed_value": 14,
         "window": "concurrent",
         "free": 0,
     }
@@ -885,7 +889,7 @@ def test_ac_925_3_resources_record_fields(
         "lanes",
     )
     assert other["can_dispatch_review"] is True
-    assert other["resources"]["reviews"]["free"] == 2
+    assert other["resources"]["reviews"]["free"] == 13
     assert other["can_plan_commit"] is False
     assert other["resources"]["plan_commits"]["free"] == 0
     assert other["resources"]["workers"]["configured_value"] == 4
@@ -1864,17 +1868,140 @@ def test_ac_925_8_refused_verb(verb: str, capsys: pytest.CaptureFixture[str]) ->
     assert "invalid choice" in err
 
 
+@pytest.mark.parametrize("verb", ENGINE_REFUSED_VERBS)
+def test_ac_925_8_engine_refused_verb(
+    verb: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """AO4 EA-19: each verb of the AO4 REFUSED_VERBS gives exit 1 and ``refused:<verb>``."""
+    code, out, _err = _run(capsys, verb)
+    assert code == 1
+    assert f"refused:{verb}" in out.splitlines()
+
+
 def test_ac_925_8_only_eligible_and_simulate(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     code, out, _err = _run(capsys, "--help")
     assert code == 0
-    # AC-951.4 (AG3 EA-7) replaces the two-verb parser of AC-925.8; the AG4 and AG6
-    # port adds boundary and manifest-check.
-    assert "{eligible,simulate,facts,start,land,boundary,manifest-check,report}" in out
+    # AC-951.4 (AG3 EA-7) replaces the two-verb parser of AC-925.8; AO3 EA-4 adds charter.
+    # AO4 EA-19 adds the engine verbs of ENGINE_VERBS.
+    assert (
+        "{eligible,simulate,facts,start,land,boundary,manifest-check,report,charter,"
+        "job-start,note,job-stop,campaign-start,status,digest,review,pause,resume,"
+        "campaign-stop,tick}" in out
+    )
     code, _out, _err = _run(capsys)
     assert code == 2
     for verb in ("eligible", "simulate"):
         code, out, _err = _run(capsys, verb, "--help")
         assert code == 0
         assert "--json" in out
+
+
+# ---------------------------------------------------------------------------
+# AC-929.6 — the reviews limit (D-17)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reviews", [1, 20])
+def test_f2p_ac929_6_charter_sets_reviews_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], reviews: int
+) -> None:
+    """A verified charter sets the configured value of the ``reviews`` record."""
+    import hashlib
+
+    from tools.tests.run_parameters_fixtures import build_fixture as bf
+
+    fx = bf.build(tmp_path / "fx", ROOT)
+    sections = _grouping(
+        tmp_path / "sections.md",
+        [_block_lines("FX1"), _block_lines("FX2")],
+        {"FX1": "pending", "FX2": "pending"},
+    ).read_text(encoding="utf-8")
+    cut = sections.index("## Session Progress")
+    tail = sections[sections.index("## Session Ownership") :]
+    head = fx.grouping_path.read_text(encoding="utf-8") + "\n"
+    fx.grouping_path.write_bytes((head + sections[cut:]).encode("utf-8"))
+    kept = hashlib.sha256((head + tail).encode("utf-8")).hexdigest()
+    charter = fx.write_text(
+        ".agent/context/orchestration/fx.charter.yaml",
+        f"""charter: "campaign-charter/1"
+id: "fx"
+sessions: ["FX1", "FX2"]
+order_rule: "advice only"
+expires: "2099-12-31T23:59:59Z"
+groupings:
+  - path: "{fx.grouping_path.relative_to(fx.repo).as_posix()}"
+    sha256: "sha256:{kept}"
+backends: {{default: "subscription-p", allowed: ["subscription-p"]}}
+concurrency: {{max_claude_workers: 1, max_codex_reviews: {reviews}}}
+decisions:
+  mode: "hdp"
+  tier_b: {{"M-5": "off", "M-6": "off", "M-8": "off"}}
+  max_tier_b_rulings_per_day: 0
+  pause_tier_b_on_any_overturn: true
+quota: {{resume_after_usage_limit: false, restarts_per_hour: 0}}
+routing_policy: null
+commits: "none"
+push: "never"
+""",
+    )
+    sha = hashlib.sha256(charter.read_bytes()).hexdigest()
+    rel = charter.relative_to(fx.repo).as_posix()
+    uid = fx.add_human(f"orchestrate start {rel} sha256:{sha}")
+    argv = ["--charter", str(charter), "--session", fx.session, "--message", uid]
+    with bf.patched_environ(fx.env()):
+        data = _eligible(capsys, fx.repo, [fx.grouping_path], *argv)
+        full = _eligible(
+            capsys,
+            fx.repo,
+            [fx.grouping_path],
+            *argv,
+            "--reviews-running",
+            str(reviews),
+        )
+    assert data["eligible"] == ["FX1"]
+    assert data["resources"]["reviews"] == {
+        "limit_name": "reviews",
+        "configured_value": reviews,
+        "observed_value": 0,
+        "window": "concurrent",
+        "free": reviews,
+    }
+    assert data["can_dispatch_review"] is True
+    assert full["resources"]["reviews"]["free"] == 0
+    assert full["can_dispatch_review"] is False
+
+
+def test_f2p_ac929_6_default_review_cap_14(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """D-17: with no charter the reviews limit is ``REVIEW_CAP``, which is 14."""
+    orch = _orch()
+    assert orch.REVIEW_CAP == 14
+    assert "reviews:14" in orch.CAPS_NOT_MODELED
+    limit = getattr(orch, "review_limit", None)
+    assert callable(limit), "tools.orch has no review_limit"
+    assert limit(None) == 14
+    repo = tmp_path / "repo"
+    grouping = _grouping(repo / "g.md", [_block_lines("A1")], {"A1": "pending"})
+    last = _eligible(capsys, repo, [grouping], "--reviews-running", "13")
+    assert last["resources"]["reviews"]["configured_value"] == 14
+    assert last["resources"]["reviews"]["free"] == 1
+    assert last["can_dispatch_review"] is True
+    full = _eligible(capsys, repo, [grouping], "--reviews-running", "14")
+    assert full["resources"]["reviews"]["free"] == 0
+    assert full["can_dispatch_review"] is False
+
+
+def test_p2p_ac929_6_eligible_without_charter_runs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``eligible`` needs no charter: the limit is then ``REVIEW_CAP``."""
+    repo = tmp_path / "repo"
+    grouping = _grouping(repo / "g.md", [_block_lines("A1")], {"A1": "pending"})
+    data = _eligible(capsys, repo, [grouping])
+    assert data["eligible"] == ["A1"]
+    reviews = data["resources"]["reviews"]
+    assert reviews["configured_value"] == _orch().REVIEW_CAP
+    assert data["can_dispatch_review"] is True

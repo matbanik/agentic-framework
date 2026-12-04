@@ -15,7 +15,8 @@ the limit and the breaker, and ``admit`` of the store makes the Claude decision 
 transaction. This tool reads that state with ``quota_view`` and adds its own events with
 ``quota_event``. The store call is the only process that it starts. ``admit --kind claude`` is a
 preview: it writes nothing and admits nothing. The Codex wait is here, because a Codex review has
-no run in the store.
+no run in the store. Its cap is the least ``max_codex_reviews`` of the open campaigns, else the
+review cap of the orchestrator (MEU-930); the store computes the worker and the restart limits.
 
 ``--now-utc`` sets the clock of a test store. The production store refuses it.
 """
@@ -180,10 +181,17 @@ def log_codex_refusal(
     )
 
 
-def codex_verdict(view: dict[str, Any], running: int) -> dict[str, Any]:
-    """The verdict for one more Codex review while ``running`` reviews run."""
+def codex_cap(view: dict[str, Any]) -> int:
+    """The least ``max_codex_reviews`` of the open campaigns, else the orchestrator's cap."""
     from tools import orch
 
+    reviews = view["campaign_limits"]["max_codex_reviews"]
+    return orch.REVIEW_CAP if reviews is None else int(reviews)
+
+
+def codex_verdict(view: dict[str, Any], running: int) -> dict[str, Any]:
+    """The verdict for one more Codex review while ``running`` reviews run."""
+    cap = codex_cap(view)
     state = view["state"]
     now = cs.parse_utc(str(view["now_utc"]))
     limits, wait, free_at = codex_wait(view["events"])
@@ -192,20 +200,17 @@ def codex_verdict(view: dict[str, Any], running: int) -> dict[str, Any]:
         verdict = "breaker_open"
         cause = len(state["breaker"]["cause"])
         window = f"{cs.BREAKER_WINDOW_S} s"
-        log_codex_refusal(
-            verdict, "restarts_per_hour", cs.BREAKER_RESTARTS, cause, window
-        )
+        # The number of the causes is the limit that opened the breaker.
+        log_codex_refusal(verdict, "restarts_per_hour", cause, cause, window)
     elif free_at is not None and now < free_at:
         verdict, retry = "codex_backoff", cs.format_utc(free_at)
         log_codex_refusal(
             verdict, "codex_backoff_s", wait, limits, "since the last codex_ok"
         )
-    elif running >= orch.REVIEW_CAP:
+    elif running >= cap:
         verdict = "at_capacity"
-        log_codex_refusal(verdict, "reviews", orch.REVIEW_CAP, running, "now")
-    return answer_of(
-        verdict, state, window=orch.REVIEW_CAP, running=running, retry_after=retry
-    )
+        log_codex_refusal(verdict, "reviews", cap, running, "now")
+    return answer_of(verdict, state, window=cap, running=running, retry_after=retry)
 
 
 def probe_due(view: dict[str, Any], now: datetime) -> bool:

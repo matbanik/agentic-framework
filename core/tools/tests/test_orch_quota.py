@@ -1509,8 +1509,8 @@ OLD_ROWS = ([("old", "stopped", "exec")], [("old-seg", "old", "finalized")])
 
 
 def test_ac_928_7_the_store_version_is_11() -> None:
-    assert cs.SCHEMA_VERSION == 11
-    assert set(cs.SCHEMA_STEPS) == set(range(1, 12))
+    assert cs.SCHEMA_VERSION >= 11
+    assert set(cs.SCHEMA_STEPS) == set(range(1, cs.SCHEMA_VERSION + 1))
 
 
 def test_ac_928_7_a_v10_store_migrates_at_each_crash_point(tmp_path: Path) -> None:
@@ -1523,11 +1523,13 @@ def test_ac_928_7_a_v10_store_migrates_at_each_crash_point(tmp_path: Path) -> No
         crashed = run_cli(db, "init", env={"CREDITS_TEST_CRASH_AT": f"init:{point}"})
         assert crashed.code == 9, crashed.show()
         done = point == "after_commit"
-        assert (version(db), has_events(db)) == ((11, True) if done else (10, False))
+        assert (version(db), has_events(db)) == (
+            (cs.SCHEMA_VERSION, True) if done else (10, False)
+        )
         assert kept(db) == OLD_ROWS
         again = run_cli(db, "init")
         assert again.code == 0, again.show()
-        assert (version(db), has_events(db)) == (11, True)
+        assert (version(db), has_events(db)) == (cs.SCHEMA_VERSION, True)
         assert kept(db) == OLD_ROWS
 
 
@@ -1536,7 +1538,7 @@ def test_ac_928_7_a_v8_store_gets_the_columns_of_three_versions(tmp_path: Path) 
     old_store(db, 8)
     out = run_cli(db, "init")
     assert out.code == 0, out.show()
-    assert version(db) == 11
+    assert version(db) == cs.SCHEMA_VERSION
     assert columns(db) >= {"auth_method", "cli_version", "resets_at_utc"}
     with contextlib.closing(sqlite3.connect(db)) as con:
         info = con.execute("PRAGMA table_info(quota_events)").fetchall()
@@ -1554,7 +1556,7 @@ def test_ac_928_7_a_v8_store_gets_the_columns_of_three_versions(tmp_path: Path) 
 
 def test_ac_928_7_a_newer_store_is_refused(st: Store) -> None:
     with contextlib.closing(sqlite3.connect(st.db)) as con:
-        con.execute("PRAGMA user_version = 12")
+        con.execute(f"PRAGMA user_version = {cs.SCHEMA_VERSION + 1}")
     out = st.cli("quota_view")
     assert out.code == 3, out.show()
     assert out.error == "schema_too_new"
