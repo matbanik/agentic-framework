@@ -47,9 +47,8 @@ When no session path is provided, auto-discover in this order:
 # 1. Find the most recent session digest
 # (check .agent/context/sessions/ for latest digest.md)
 
-# 2. Find the most recent reflection file
-Get-ChildItem docs/execution/reflections/*.md |
-  Sort-Object LastWriteTime -Descending | Select-Object -First 3
+# 2. Find the reflections linked to the reviewed plan (its own reflection ranks first)
+uv run python tools/linked_reflection.py pick --repo . --plan docs/execution/plans/{plan-slug}
 
 # 3. Find the most recent task plan
 Get-ChildItem docs/execution/plans/ -Directory |
@@ -187,12 +186,36 @@ Present the RULE-{N} set to the human for validation before appending to any fil
 
 ## Step 6: Aggregate Telemetry Cadence (every ~5–10 sessions)
 
-> Cadence gate (AC-3.3). The per-session friction review above is qualitative; this step is the
-> quantitative roll-up that turns the reflection corpus into a single report instead of a manual
-> 13-agent audit. Run it when **≥5 new reflections** have accrued since the last dated report in
-> `.agent/reports/` (cap ~10 — don't let the backlog grow unbounded).
+> Cadence gate (AC-3.3, AC-983.5). The per-session friction review above is qualitative. This
+> step is the quantitative roll-up: it turns the reflection corpus into one dated report, not a
+> manual 13-agent audit.
 
-**When to run:** count reflections newer than the latest `.agent/reports/coverage_*.md`. If ≥5, run; else skip and note "cadence not due".
+**Caller:** the `H2-3d` row of `.agent/templates/TASK-TEMPLATE.md` runs this step at each
+closeout, after `RESIDUE_FILL`:
+
+```powershell
+uv run python tools/aggregate_reflections.py --cadence `
+  --input docs/execution/reflections `
+  --registry .agent/schemas/registry.yaml `
+  --output .agent/reports `
+  --action-log .agent/reports/action-log.md `
+  *> {{RECEIPTS_DIR}}/agg-cadence.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/agg-cadence.txt; exit $code
+```
+
+`CADENCE` counts the new reflections. A reflection is new when the `Files read` list of the
+`## Corpus` section of the newest `.agent/reports/coverage_*.md` does not name it. A report with no
+such list is older than MEU-983. For that report, a reflection is new when its frontmatter `date`
+(else the date in its file name) is on or after the date in the report name.
+
+- Fewer than 5 new reflections: it prints `cadence_not_due new=<n>` and writes nothing.
+- 5 or more: it writes the report pair. It appends one `deferred` row for each surfaced
+  recommendation to `.agent/reports/action-log.md`. It prints
+  `cadence_report <md> new=<n> recommendations=<k>`. The notes of each row name the roll-up issue
+  `REFLECTION-ROLLUP-<YYYYMMDD>`, which H2-3d files.
+- More than 10 new reflections: it also prints `cadence_overdue`.
+- A failure prints `cadence_fail:<reason>` and exits 1.
+
+**Manual form:** to roll up the corpus outside a closeout, run the aggregator without `--cadence`:
 
 ```powershell
 # Roll up the full reflection corpus into a dated report (md + json)
@@ -203,25 +226,16 @@ uv run python tools/aggregate_reflections.py `
   *> {{RECEIPTS_DIR}}/agg-cadence.txt; Get-Content {{RECEIPTS_DIR}}/agg-cadence.txt
 ```
 
-> [!IMPORTANT]
-> **`aggregate_reflections.py` is NOT shipped** with this package (`core/MANIFEST.md`
-> §Deliberately EXCLUDED) — it reads a reflection corpus whose section-id vocabulary is
-> the adopter's own, so a stub would emit real-looking numbers about nothing. Nothing in
-> the review, closeout, or dispatch path depends on it; only this cadence step does.
->
-> Until you write it: Steps 1–5 above still run in full, and this step is **skipped with
-> a recorded basis** ("aggregator not implemented"), not silently. Do not substitute a
-> hand-written roll-up presented as a report — the whole point of the cadence gate is
-> that the numbers are reproducible from the corpus. What you must NOT do is drop the
-> action-log discipline below: a decision made from the qualitative review still gets a
-> disposition row.
-
 The dated report (`.agent/reports/coverage_{YYYYMMDD_HHMMSS}.md`) contains:
-- **Corpus** — discovered / parsed / skipped counts (with reasoned skips)
+- **Corpus** — discovered / parsed / skipped counts (with reasoned skips), and the
+  `Files read` list that `CADENCE` reads back
 - **Top sections by citation rate** + **Pruning candidates** (P0 never auto-pruned)
 - **Statistical-power floor** (EI3 — `MIN_SECTION_SAMPLE`; thin sections labeled `INSUFFICIENT_DATA`, not pruned)
-- **Section-id vocabulary** (AC-1.4 — unknown/normalized ids)
+- **Section-id vocabulary** (AC-1.4 — unknown/normalized ids, and for AC-983.4 the
+  alias candidate or the ambiguous targets of each unknown id)
 - **Finding categories** (AC-2.1), **Review-round churn** (AC-2.2), **Effort & delegation** (AC-2.3)
+- **Lessons** (AC-983.3) — the RULE-n blocks by `DESTINATION`, the rules with
+  `DESTINATION: none` or with no destination, and the `SUPERSEDES` chains
 
 **Act on it:** surface `PRUNING_CANDIDATE` / `RAREBUT_DECISIVE` / `INVESTIGATE_DECAY` rows and the
 delegation candidates to the human via `/plan-corrections` — never auto-prune (P0 safety). The
@@ -240,25 +254,14 @@ uv run python tools/append_action_log.py `
   --section {section_id} `
   --disposition {acted|deferred|rejected} `
   --link-notes "{/plan-corrections link or rationale}" `
+  --path .agent/reports/action-log.md `
+  --registry .agent/schemas/registry.yaml `
   *> {{RECEIPTS_DIR}}/action-log.txt; Get-Content {{RECEIPTS_DIR}}/action-log.txt
 ```
 
-> [!NOTE]
-> **`append_action_log.py` is NOT shipped** (`core/MANIFEST.md` §Deliberately EXCLUDED).
-> Its absence costs a line of typing, not a control: append the row by hand, creating
-> `.agent/reports/action-log.md` with this header on first use —
->
-> ```markdown
-> | Date | Report | Recommendation | Section | Disposition | Link / notes |
-> |---|---|---|---|---|---|
-> | 2026-01-15 | coverage_20260115_090000.md | PRUNING_CANDIDATE | agents-execution-contract | deferred | thin sample, re-check next cadence |
-> ```
->
-> The columns are exactly the flags above, in that order. The requirement is the row,
-> not the tool.
-
-A cadence run is not complete until every surfaced recommendation has a disposition row in
-`.agent/reports/action-log.md`.
+A `CADENCE` run writes the `deferred` row of each surfaced recommendation. When the human
+decides, append a new row with the final disposition. A manual run is not complete until every
+surfaced recommendation has a disposition row in `.agent/reports/action-log.md`.
 
 ---
 

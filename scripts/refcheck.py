@@ -334,16 +334,6 @@ TOOL_CLASSES: dict[str, tuple[str, str]] = {
         "convenience -- the verdict is already readable as final.json, which is what "
         "review_ledger.py records -- so the workflow names the fallback inline.",
     ),
-    "tools/aggregate_reflections.py": (
-        "not-shipped",
-        "Rolls reflection YAML blocks into a corpus view. Useful once an adopter has "
-        "a run of reflections; nothing in the review or closeout path depends on it.",
-    ),
-    "tools/append_action_log.py": (
-        "not-shipped",
-        "Appends a dated row to an action log. The workflow states the manual edit "
-        "it replaces, so its absence costs a line of typing, not a control.",
-    ),
 }
 
 #: Setup-time relocations the ADOPTION-GUIDE prescribes: the package ships one path,
@@ -356,6 +346,7 @@ PATH_ALIASES = {
        for name in ("PLAN", "TASK", "HANDOFF", "REVIEW", "REFLECTION",
                     "PHASE-SPEC", "BUILD-PRIORITY-MATRIX")},
     ".agent/templates/BUILD_PLAN-STUB.md": "core/templates/BUILD_PLAN-STUB.md",
+    "docs/execution/reflections/EXAMPLE-v3.md": "core/templates/REFLECTION-EXAMPLE-v3.md",
 }
 
 

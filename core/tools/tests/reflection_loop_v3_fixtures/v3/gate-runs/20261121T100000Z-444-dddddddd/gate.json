@@ -1,0 +1,32 @@
+{
+  "started_utc": "2026-11-21T10:00:00Z",
+  "finished_utc": "2026-11-21T10:08:20Z",
+  "argv": [
+    "tools/validate_codebase.py",
+    "--scope",
+    "full"
+  ],
+  "summary": {
+    "passed": true,
+    "blocking_passed": 2,
+    "blocking_failed": 0,
+    "advisory_count": 0,
+    "skipped_count": 0,
+    "not_run_count": 0,
+    "total_duration_s": 500.0
+  },
+  "checks": [
+    {
+      "name": "pytest",
+      "passed": true,
+      "blocking": true,
+      "skipped": false
+    },
+    {
+      "name": "pyright",
+      "passed": true,
+      "blocking": true,
+      "skipped": false
+    }
+  ]
+}

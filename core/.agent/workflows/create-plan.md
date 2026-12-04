@@ -113,9 +113,9 @@ Within a loop, more rounds come only from a named human's `review_ledger.py cont
 
 ### 1. Discover What's Completed
 
-If PROFILE **D9 is no**, skip this CLI. List `.agent/context/handoffs` plus the
-latest `docs/execution/reflections/*.md` instead, then continue to Step 2 using
-the D3 spec hub from PROFILE.
+If PROFILE **D9 is no**, skip this CLI. List `.agent/context/handoffs` instead and
+find the linked reflections (below), then continue to Step 2 using the D3 spec hub
+from PROFILE.
 
 If PROFILE **D9 is yes**, scan these sources to build a picture of current progress:
 
@@ -130,7 +130,13 @@ From the handoffs and registry, determine:
 - Which are 🟡 ready_for_review or 🔴 changes_required
 - Which are ⬜ pending
 
-If the most recent reflection has "Next Session Design Rules," apply those to today's planning.
+Then find the reflections of the same work. Use the slug of the plan, its MEU ids and its grouping file when you know them:
+
+```powershell
+python tools/linked_reflection.py pick --repo . --slug <slug> --meu <MEU-id> --grouping <grouping file> *> {{RECEIPTS_DIR}}/create-plan-linked.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/create-plan-linked.txt; exit $code
+```
+
+Give `--meu` once for each MEU id. Leave out `--meu` and `--grouping` when the plan has none. The tool ranks the reflections by plan, then by shared MEU ids, then by grouping file. It reads the frontmatter and never the file time. Apply the "Next Session Design Rules" of each `linked` file to today's planning. `linked_none` means that the tool found no earlier reflection of this work, so no earlier rules apply.
 
 ### 2. Identify What's Next
 

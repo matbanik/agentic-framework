@@ -1,0 +1,3 @@
+{"type": "user", "uuid": "o01", "timestamp": "2026-11-20T09:00:00.000Z", "userType": "external", "origin": {"kind": "human"}, "message": {"role": "user", "content": "Other work."}}
+{"type": "assistant", "uuid": "o02", "timestamp": "2026-11-20T09:00:10.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "Now I run it. PRIVATE-TEXT-7f3a9c"}, {"type": "tool_use", "id": "o1", "name": "Bash", "input": {"command": "python -m pytest tests/y.py"}}]}}
+{"type": "user", "uuid": "o03", "timestamp": "2026-11-20T09:30:10.000Z", "toolUseResult": {"stdout": "PRIVATE-TEXT-7f3a9c"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "o1", "is_error": false, "content": "output PRIVATE-TEXT-7f3a9c"}]}}

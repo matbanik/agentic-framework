@@ -1,0 +1,1 @@
+clone_ready fixture-clone-gone-4b2e base=0000000

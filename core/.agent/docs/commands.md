@@ -156,6 +156,28 @@ pytest --cov=packages/core --cov-report=term            # Coverage (advisory)
 # npm run dev                                               # Electron UI
 ```
 
+### Reflection loop v3 (exact evidence)
+
+The reflection commands of `TASK-TEMPLATE.md` H2-2, H2-3d and H2-6, and of `create-plan.md` Step 1
+and `execution-session.md` §2 (MEU-980..983). `<plan>` is the plan slug. Each command prints one
+token line: `facts_ok`, `residue_ok`, `residue_final_ok`, `linked_*` or `cadence_*`.
+`RESIDUE_FILL` moves residue only with `--move`, and never deletes a file. The framework tools have no path default, so each command gives each path. `--repo` is the repository root. `<gate-run-root>` is the folder of the gate-run records. `<transcript-dir>` is the transcript folder of the agent harness. These lines are
+receipt forms in the PowerShell pattern of `output-evidence-policy.md`; they are exact evidence,
+so when RTK is installed, put `rtk proxy` before each one.
+
+```powershell
+# FACTS_FILL: H2-2 with --cutoff H2-2; H2-6 with --cutoff H2-6, after the COMMIT land
+uv run python tools/reflection_facts.py fill --repo . --plan docs/execution/plans/<plan> --reflection <reflection-file> --cutoff <row> --gate-root <gate-run-root> --transcripts <transcript-dir> --handoffs .agent/context/handoffs *> {{RECEIPTS_DIR}}/<plan>/facts-fill.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/<plan>/facts-fill.txt; exit $code
+# RESIDUE_FILL: H2-3d
+uv run python tools/reflection_facts.py residue --repo . --plan docs/execution/plans/<plan> --reflection <reflection-file> --receipts {{RECEIPTS_DIR}}/<plan> --move --archive-root <archive-root> *> {{RECEIPTS_DIR}}/<plan>/residue-fill.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/<plan>/residue-fill.txt; exit $code
+# RESIDUE_FINAL: H2-6, after the COMMIT land
+uv run python tools/reflection_facts.py residue --repo . --plan docs/execution/plans/<plan> --reflection <reflection-file> --receipts {{RECEIPTS_DIR}}/<plan> --final *> {{RECEIPTS_DIR}}/<plan>/residue-final.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/<plan>/residue-final.txt; exit $code
+# LINKED_PICK: create-plan.md Step 1 and execution-session.md §2
+uv run python tools/linked_reflection.py pick --repo . --plan docs/execution/plans/<plan> *> {{RECEIPTS_DIR}}/<plan>/linked-pick.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/<plan>/linked-pick.txt; exit $code
+# CADENCE: H2-3d, after RESIDUE_FILL
+uv run python tools/aggregate_reflections.py --cadence --input docs/execution/reflections --registry .agent/schemas/registry.yaml --output .agent/reports --action-log .agent/reports/action-log.md *> {{RECEIPTS_DIR}}/<plan>/cadence.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/<plan>/cadence.txt; exit $code
+```
+
 
 ## Skills
 

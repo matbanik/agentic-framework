@@ -182,6 +182,25 @@ REFLECTION_MARKERS = (
     "loaded:",
     "decisive_rules:",
 )
+#: The reflection template versions. A reflection with no ``template_version`` key is v2.
+REFLECTION_V2 = "2.0"
+REFLECTION_V3 = "3.0"
+#: The v3 markers (MEU-982): the facts block replaces the fixed-value self-scores, so
+#: ``Rule Adherence`` is gone, and the session questions and the residue ledger are new.
+REFLECTION_MARKERS_V3 = (
+    "Session Facts",
+    "Friction Log|Execution Trace",
+    "Session Questions",
+    "Decisions Log",
+    "Pattern Extraction|Patterns to KEEP",
+    "Next Session Design Rules|RULE-",
+    "Efficiency Metrics",
+    "Residue Ledger",
+    "Instruction Coverage|schema: v1",
+    "sections:",
+    "loaded:",
+    "decisive_rules:",
+)
 
 STATUS_CELL_RE = re.compile(r"^`?\[(x|X| |/|B)\]`?$")
 VERDICT_LINE_RE = re.compile(r"^\s*[*_`]*verdict[*_`]*\s*:\s*(.*?)\s*$", re.IGNORECASE)
@@ -521,8 +540,27 @@ def check_reflection(path: Path) -> str | None:
     text = read_text(path)
     if text is None:
         return f"no file {path.name}"
-    absent = missing_markers(text, REFLECTION_MARKERS)
+    version = reflection_version(text)
+    if version == REFLECTION_V3:
+        markers = REFLECTION_MARKERS_V3
+    elif version == REFLECTION_V2:
+        markers = REFLECTION_MARKERS
+    else:
+        return f"reflection_version_unknown: {version}"
+    absent = missing_markers(text, markers)
     return ("reflection markers missing: " + ", ".join(absent)) if absent else None
+
+
+def reflection_version(text: str) -> str:
+    """The ``template_version`` of a reflection or template, or ``2.0`` when it has no key.
+
+    The value loses its quotes and its spaces. The readers before v3 did not read the key,
+    and the old reflections and the test fixtures have no key, so no key means v2.
+    """
+    raw = frontmatter(text).get("template_version")
+    if raw is None:
+        return REFLECTION_V2
+    return raw.strip().strip("\"'").strip()
 
 
 def check_metrics(path: Path, plan: str, meus: list[str] | None) -> str | None:

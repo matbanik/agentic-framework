@@ -60,24 +60,30 @@ if __package__ == "tools":
     from tools.completion_preflight import (
         FORMAT_C5,
         PENDING_SETS,
+        REFLECTION_V2,
+        REFLECTION_V3,
         STAGE_GATE,
         STAGE_STATUS,
         STAGES,
         CloseoutFormatError,
         closeout_format,
         pending_set_for,
+        reflection_version,
     )
     from tools.durable_evidence import blocked_evidence_problems, evidence_problems
 else:
     from completion_preflight import (
         FORMAT_C5,
         PENDING_SETS,
+        REFLECTION_V2,
+        REFLECTION_V3,
         STAGE_GATE,
         STAGE_STATUS,
         STAGES,
         CloseoutFormatError,
         closeout_format,
         pending_set_for,
+        reflection_version,
     )
     from durable_evidence import blocked_evidence_problems, evidence_problems
 
@@ -127,6 +133,94 @@ UNFILLED = (
 SCHEMA_FIELD = re.compile(r"^  ([a-z_][a-z0-9_]*):\s*$")
 YAML_FENCE = re.compile(r"```ya?ml\n(.*?)```", re.DOTALL)
 RULE_LINE = re.compile(r"^RULE-\d+:\s*(\S.*)$", re.MULTILINE)
+
+# ------------------------------------------------------ reflection v3 (MEU-982)
+#
+# A reflection's frontmatter ``template_version`` picks its contract: ``"3.0"`` is
+# V3_CONTRACT, ``"2.0"`` or no key is v2 (the old reflections have no key), any other
+# value is refused. The v3 template drops the self-scored Rule Adherence and adds a
+# script-written facts block, fourteen session questions and a residue ledger.
+
+#: The markers that a v3 reflection template holds. A v2 template keeps the framework
+#: rule: its own headings are the contract, so no marker list is imposed on it.
+REFLECTION_V3_TEMPLATE_MARKERS = (
+    "Session Facts",
+    "Friction Log",
+    "Session Questions",
+    "Pattern Extraction",
+    "Next Session Design Rules",
+    "Efficiency Metrics",
+    "Residue Ledger",
+    "Instruction Coverage",
+)
+#: The headings of the v2 template (6 ``##`` + 9 ``###``). They are held here, not read
+#: from the template, so a v2 reflection keeps its contract when the template is v3.
+V2_HEADINGS = (
+    "## Execution Trace",
+    "### Friction Log",
+    "### Quality Signal Log",
+    "### Workflow Signal Log",
+    "### Decisions Log",
+    "## Pattern Extraction",
+    "### Patterns to KEEP",
+    "### Patterns to DROP",
+    "### Patterns to ADD",
+    "### Calibration Adjustment",
+    "## Next Session Design Rules",
+    "## Next Day Outline",
+    "## Efficiency Metrics",
+    "### Rules Sampled for Adherence Check",
+    "## Instruction Coverage",
+)
+#: V3_CONTRACT: the headings of a v3 reflection, each on a line of its own.
+V3_HEADINGS = (
+    "## Session Facts",
+    "### Friction Log",
+    "### Quality Signal Log",
+    "### Workflow Signal Log",
+    "### Session Questions",
+    "### Decisions Log",
+    "## Pattern Extraction",
+    "## Next Session Design Rules",
+    "## Efficiency Metrics",
+    "## Residue Ledger",
+    "## Instruction Coverage",
+)
+#: V3_QUESTIONS: the titles of the 14 session questions, in order.
+V3_QUESTIONS = (
+    "Residue ledger after cleanup",
+    "Time with units, by bucket",
+    "Gate record filled from `gate.json`",
+    "Parallel or targeted runs",
+    "Per review finding",
+    "Changes after approval",
+    "Other lanes",
+    "Secrets",
+    "Synthetic vs real evidence",
+    "Human interaction",
+    "Rule destination and supersession",
+    "New harness conflicts only",
+    "Overturned explanations",
+    "Falsifiable check",
+)
+#: RULE_FIELDS: the lines of a v3 RULE-n block after its ``RULE-n:`` line.
+RULE_FIELDS = ("SOURCE", "EXAMPLE", "DESTINATION", "SUPERSEDES")
+RULE_DESTINATION_RE = re.compile(
+    r"^(?:AGENTS\.md|GUARDRAILS\.md|TASK-TEMPLATE\.md|PLAN-TEMPLATE\.md"
+    r"|reflection TEMPLATE\.md|memory|none|(?:workflow|skill|tool) \S+|KI \S+)$"
+)
+RULE_SUPERSEDES_RE = re.compile(r"^(?:none|\S+\.md#RULE-\d+)$")
+RULE_FENCE_RE = re.compile(r"^```[^\n]*\n(?P<body>.*?)^```", re.MULTILINE | re.DOTALL)
+QUESTION_START_RE = re.compile(r"^\s*\d+\.\s+\*\*")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+#: The Outcome row of the facts block: ``| Outcome | <outcome> (cutoff=<row> ...) |``.
+FACTS_OUTCOME_RE = re.compile(
+    r"^\| Outcome \| (?P<outcome>.+?) \(cutoff=(?P<cutoff>[^ )]+)", re.MULTILINE
+)
+#: ``session:`` of the Instruction Coverage block, as a block mapping or a flow mapping.
+#: Read with a pattern, not a YAML parser, for the reason ``frontmatter`` gives.
+SESSION_BLOCK_RE = re.compile(r"^session:[ \t]*\n(?P<body>(?:[ \t]+[^\n]*\n?|[ \t]*\n)*)", re.MULTILINE)
+SESSION_FLOW_RE = re.compile(r"^session:[ \t]*\{(?P<body>[^}\n]*)\}", re.MULTILINE)
 
 
 class Refuse(Exception):
@@ -1855,20 +1949,8 @@ def check_linked_records(
     return f"{len(linked)} linked decision(s) agree with the ledger"
 
 
-def check_reflection(
-    text: str,
-    path: str,
-    template_path: str | None,
-    schema_path: str | None,
-    decision_sources_paths: list[str] | None = None,
-    decision_issue: str | None = None,
-) -> list[str]:
-    notes = []
-
-    # Checked before anything else. Every other arm below passes on a fresh copy of
-    # the template -- the headings are all there and the fenced YAML block is
-    # complete -- so an unfilled reflection is the one input that would otherwise
-    # sail through the whole gate.
+def _refuse_unfilled(text: str, path: str) -> None:
+    """Refuse a reflection that still holds a marker of the template."""
     found = [marker for marker in UNFILLED if marker in text]
     if found:
         raise Refuse(
@@ -1879,33 +1961,23 @@ def check_reflection(
             "here, which is why the markers are checked directly."
         )
 
-    if template_path:
-        template = read_text(template_path, "reflection template")
-        headings = re.findall(r"^##+ .+$", template, re.MULTILINE)
-        # Placeholder headings in the template are prompts, not required sections.
-        required = [h for h in headings if not PLACEHOLDER.search(h)]
-        absent = [h for h in required if h not in text]
-        if absent:
-            raise Refuse(
-                f"reflection {path} is missing {len(absent)} section(s) present in "
-                f"{template_path}: {', '.join(a.strip('# ') for a in absent[:6])}"
-                + (" ..." if len(absent) > 6 else "")
-            )
-        notes.append(f"all {len(required)} template section(s) present")
 
+def _coverage_block(text: str, path: str, schema_path: str | None) -> tuple[str, list[str]]:
+    """The Instruction Coverage block, with the schema's required fields checked in it."""
+    notes: list[str] = []
+    # Looked for inside the fenced YAML block, not anywhere in the document. A
+    # field name that appears only in the surrounding prose is a mention, not an
+    # emission, and the aggregator reads the block.
+    fences = YAML_FENCE.findall(text)
+    if not fences:
+        raise Refuse(
+            f"reflection {path} has no fenced ```yaml block. The Instruction "
+            f"Coverage section is defined as exactly one such block; without it "
+            f"there is nothing for the aggregator to read."
+        )
+    block = max(fences, key=len)
     if schema_path:
         required = schema_required_fields(read_text(schema_path, "reflection schema"), schema_path)
-        # Looked for inside the fenced YAML block, not anywhere in the document. A
-        # field name that appears only in the surrounding prose is a mention, not an
-        # emission, and the aggregator reads the block.
-        fences = YAML_FENCE.findall(text)
-        if not fences:
-            raise Refuse(
-                f"reflection {path} has no fenced ```yaml block. The Instruction "
-                f"Coverage section is defined as exactly one such block; without it "
-                f"there is nothing for the aggregator to read."
-            )
-        block = max(fences, key=len)
         absent = [k for k in required if not re.search(rf"^{re.escape(k)}:", block, re.MULTILINE)]
         if absent:
             raise Refuse(
@@ -1914,7 +1986,11 @@ def check_reflection(
                 + (" ..." if len(absent) > 8 else "")
             )
         notes.append(f"all {len(required)} required schema field(s) emitted")
+    return block, notes
 
+
+def _check_rule_dispositions(text: str, path: str) -> list[str]:
+    """Patterns to ADD/DROP need a RULE line, and each RULE needs its SOURCE line."""
     # Dispositions need a durable home. "Patterns to ADD/DROP" is where a reflection
     # decides something; `## Next Session Design Rules` is the only part of the
     # template that carries a decision into the next session. A reflection that
@@ -1937,22 +2013,24 @@ def check_reflection(
             f"session, and the observation is lost while the reflection reads as "
             f"complete."
         )
-    if rules:
-        # Each rule needs its SOURCE line: an unsourced rule is the "uncited best
-        # practice" this framework rejects everywhere else (AV-6).
-        blocks = re.findall(r"^RULE-\d+:.*?(?=^RULE-\d+:|\Z)", text, re.MULTILINE | re.DOTALL)
-        unsourced = [b.splitlines()[0] for b in blocks if not re.search(r"^SOURCE:\s*\S", b, re.MULTILINE)]
-        if unsourced:
-            raise Refuse(
-                f"reflection {path} has {len(unsourced)} design rule(s) with no "
-                f"SOURCE line: {'; '.join(u[:60] for u in unsourced[:3])}. An "
-                f"uncited rule is the 'best practice' the review checklist rejects "
-                f"(AV-6) -- name the signal that produced it."
-            )
-        notes.append(f"{len(rules)} design rule(s), all sourced")
-    else:
-        notes.append("no patterns raised, no design rules required")
+    if not rules:
+        return ["no patterns raised, no design rules required"]
+    # Each rule needs its SOURCE line: an unsourced rule is the "uncited best
+    # practice" this framework rejects everywhere else (AV-6).
+    blocks = re.findall(r"^RULE-\d+:.*?(?=^RULE-\d+:|\Z)", text, re.MULTILINE | re.DOTALL)
+    unsourced = [b.splitlines()[0] for b in blocks if not re.search(r"^SOURCE:\s*\S", b, re.MULTILINE)]
+    if unsourced:
+        raise Refuse(
+            f"reflection {path} has {len(unsourced)} design rule(s) with no "
+            f"SOURCE line: {'; '.join(u[:60] for u in unsourced[:3])}. An "
+            f"uncited rule is the 'best practice' the review checklist rejects "
+            f"(AV-6) -- name the signal that produced it."
+        )
+    return [f"{len(rules)} design rule(s), all sourced"]
 
+
+def _check_decisions_log_filled(text: str, path: str) -> None:
+    """Refuse a Decisions Log that still holds the template example line."""
     # The Decisions Log is a short list of reversible choices with links, or None.
     # The template's example line left in place is not a list of choices.
     log = re.search(r"^### Decisions Log\n(?P<body>.*?)(?=^##+ |\Z)", text, re.MULTILINE | re.DOTALL)
@@ -1961,8 +2039,254 @@ def check_reflection(
             f"reflection {path} Decisions Log still holds the template example; list the "
             f"reversible choices with links, or write None. (human-decision-protocol.md §6)."
         )
+
+
+def check_reflection(
+    text: str,
+    path: str,
+    template_path: str | None,
+    schema_path: str | None,
+    decision_sources_paths: list[str] | None = None,
+    decision_issue: str | None = None,
+    *,
+    task: str | Path | None = None,
+    require_residue: bool = False,
+    final: bool = False,
+) -> list[str]:
+    """Check a reflection by its ``template_version``: V3_CONTRACT for v3, else v2.
+
+    TASK is the plan's ``task.md`` for the v3 outcome check; None reads it from the
+    reflection's ``plan_source``. REQUIRE_RESIDUE needs a filled residue ledger (the
+    ``--require-residue`` flag and every ``--stage``). FINAL adds the ``--stage final``
+    checks. A v2 reflection ignores the three.
+    """
+    version = reflection_version(text)
+    if version not in (REFLECTION_V2, REFLECTION_V3):
+        raise Refuse(
+            f"reflection_version_unknown: {version} ({path}). The template_version key "
+            f"selects the contract, and only {REFLECTION_V2} and {REFLECTION_V3} exist."
+        )
+    template = read_text(template_path, "reflection template") if template_path else None
+    template_version = reflection_version(template) if template is not None else None
+    if template_version is not None and template_version not in (REFLECTION_V2, REFLECTION_V3):
+        raise Refuse(f"reflection_version_unknown: template {template_version} ({template_path})")
+    if template is not None and template_version == REFLECTION_V3:
+        for marker in REFLECTION_V3_TEMPLATE_MARKERS:
+            if marker not in template:
+                raise Refuse(f"reflection template missing {marker} ({template_path})")
+    if version == REFLECTION_V3:
+        return _check_reflection_v3(
+            text,
+            path,
+            schema_path,
+            decision_sources_paths,
+            decision_issue,
+            task=task,
+            require_residue=require_residue,
+            final=final,
+        )
+
+    notes = []
+
+    # Checked before anything else. Every other arm below passes on a fresh copy of
+    # the template -- the headings are all there and the fenced YAML block is
+    # complete -- so an unfilled reflection is the one input that would otherwise
+    # sail through the whole gate.
+    _refuse_unfilled(text, path)
+
+    if template is not None:
+        if template_version == REFLECTION_V3:
+            # A v2 reflection under the v3 template keeps the v2 contract.
+            required = list(V2_HEADINGS)
+            origin = "the v2 contract"
+        else:
+            headings = re.findall(r"^##+ .+$", template, re.MULTILINE)
+            # Placeholder headings in the template are prompts, not required sections.
+            required = [h for h in headings if not PLACEHOLDER.search(h)]
+            origin = str(template_path)
+        absent = [h for h in required if h not in text]
+        if absent:
+            raise Refuse(
+                f"reflection {path} is missing {len(absent)} section(s) present in "
+                f"{origin}: {', '.join(a.strip('# ') for a in absent[:6])}"
+                + (" ..." if len(absent) > 6 else "")
+            )
+        notes.append(f"all {len(required)} template section(s) present")
+
+    if schema_path:
+        notes += _coverage_block(text, path, schema_path)[1]
+
+    notes += _check_rule_dispositions(text, path)
+    _check_decisions_log_filled(text, path)
     # human-decision-protocol.md §6: the stage logs hold the one record of each
     # decision; read them so a blank, pending or non-text entry is refused.
+    if decision_sources_paths:
+        notes.append(check_decisions_log(decision_sources_paths, decision_issue))
+    return notes
+
+
+def _section_lines(text: str, heading: str) -> list[str]:
+    """The lines after the HEADING line, up to the next heading line (or the end)."""
+    lines = text.splitlines()
+    try:
+        start = lines.index(heading) + 1
+    except ValueError:
+        return []
+    out: list[str] = []
+    for line in lines[start:]:
+        if line.startswith("#"):
+            break
+        out.append(line)
+    return out
+
+
+def _check_v3_questions(text: str) -> None:
+    """Each of V3_QUESTIONS is present, in its place, with a nonblank answer."""
+    lines = _section_lines(text, "### Session Questions")
+    for number, title in enumerate(V3_QUESTIONS, start=1):
+        start = re.compile(rf"^\s*{number}\.\s+\*\*{re.escape(title)}:\*\*")
+        index = next((i for i, line in enumerate(lines) if start.match(line)), None)
+        if index is None:
+            raise Refuse(f"question_missing:{number} ({title})")
+        answer: list[str] = []
+        for line in lines[index + 1 :]:
+            if QUESTION_START_RE.match(line):
+                break
+            answer.append(line)
+        if not HTML_COMMENT_RE.sub("", "\n".join(answer)).strip():
+            raise Refuse(f"question_unanswered:{number} ({title})")
+
+
+def _check_v3_rules(text: str) -> int:
+    """Each RULE-n block of the design rules holds RULE_FIELDS with allowed values."""
+    section = "\n".join(_section_lines(text, "## Next Session Design Rules")) + "\n"
+    count = 0
+    for fence in RULE_FENCE_RE.finditer(section):
+        body = fence.group("body").splitlines()
+        rule = re.match(r"(RULE-\d+):", body[0]) if body else None
+        if rule is None:
+            continue
+        count += 1
+        name = rule.group(1)
+        fields: dict[str, str] = {}
+        for line in body[1:]:
+            key, sep, value = line.partition(":")
+            if sep and key.strip() in RULE_FIELDS:
+                fields[key.strip()] = value.strip()
+        for key in RULE_FIELDS:
+            if key not in fields:
+                raise Refuse(f"rule_field_missing:{name}:{key}")
+        if RULE_DESTINATION_RE.match(fields["DESTINATION"]) is None:
+            raise Refuse(f"rule_destination_bad:{name}: {fields['DESTINATION']!r}")
+        if RULE_SUPERSEDES_RE.match(fields["SUPERSEDES"]) is None:
+            raise Refuse(f"rule_supersedes_bad:{name}: {fields['SUPERSEDES']!r}")
+    return count
+
+
+def _yaml_session_outcome(block: str) -> str | None:
+    """``session.outcome`` of the Instruction Coverage block, or None when it has none."""
+    match = SESSION_BLOCK_RE.search(block)
+    if match is not None:
+        found = re.search(r"^[ \t]+outcome:[ \t]*(?P<value>[^#\n]*)", match.group("body"), re.MULTILINE)
+    else:
+        flow = SESSION_FLOW_RE.search(block)
+        found = (
+            re.search(r"(?:^|,)\s*outcome:\s*(?P<value>[^,]*)", flow.group("body"))
+            if flow is not None
+            else None
+        )
+    if found is None:
+        return None
+    return found.group("value").strip().strip("\"'").strip() or None
+
+
+def _v3_task_path(text: str, path: str, task: str | Path | None) -> Path:
+    """TASK, else the ``task.md`` next to the reflection's ``plan_source``."""
+    if task is not None:
+        return Path(task)
+    raw = frontmatter(text, f"reflection {path}").get("plan_source", "").strip()
+    if not raw:
+        raise Refuse("task_missing: no --task and no plan_source in the frontmatter")
+    return _CORE_ROOT / Path(raw).parent / "task.md"
+
+
+def _check_reflection_v3(
+    text: str,
+    path: str,
+    schema_path: str | None,
+    decision_sources_paths: list[str] | None,
+    decision_issue: str | None,
+    *,
+    task: str | Path | None,
+    require_residue: bool,
+    final: bool,
+) -> list[str]:
+    """V3_CONTRACT: the answers, the headings, the rules, the YAML, the blocks, the outcome."""
+    facts_tool = _module("reflection_facts")
+    if "_Answer here_" in text:
+        raise Refuse(f"answer_placeholder: reflection {path} still holds '_Answer here_'")
+    _refuse_unfilled(text, path)
+    for heading in V3_HEADINGS:
+        if re.search(rf"(?m)^{re.escape(heading)}[ \t]*$", text) is None:
+            raise Refuse(f"heading_missing:{heading} ({path})")
+    notes = [f"all {len(V3_HEADINGS)} v3 heading(s) present"]
+    _check_v3_questions(text)
+    notes.append(f"all {len(V3_QUESTIONS)} session question(s) answered")
+    _check_decisions_log_filled(text, path)
+    notes += _check_rule_dispositions(text, path)
+    rules = _check_v3_rules(text)
+    notes.append(f"{rules} v3 rule block(s) complete")
+    block, schema_notes = _coverage_block(text, path, schema_path)
+    notes += schema_notes
+
+    state = facts_tool.facts_state(text)
+    if state != "ok":
+        raise Refuse(f"facts_hand_edited: the facts block is {state}")
+    try:
+        facts = facts_tool.find_block(text, facts_tool.FACTS_BEGIN, facts_tool.FACTS_END_RE)
+    except facts_tool.FactsError as exc:
+        raise Refuse(f"facts_hand_edited: {exc}") from exc
+    if facts is None:
+        raise Refuse("facts_hand_edited: the facts block is missing")
+    task_path = _v3_task_path(text, path, task)
+    if not task_path.is_file():
+        raise Refuse(f"task_missing: {task_path}")
+    row = FACTS_OUTCOME_RE.search(facts.body(text))
+    if row is None:
+        raise Refuse("outcome_mismatch: the facts block has no Outcome row")
+    recorded, cutoff = row.group("outcome"), row.group("cutoff")
+    task_text = _read(task_path)
+    computed, _detail = facts_tool.outcome_of(task_text, cutoff)
+    if computed != recorded:
+        raise Refuse(f"outcome_mismatch: the facts say {recorded}, task.md gives {computed}")
+    stated = _yaml_session_outcome(block)
+    if stated != recorded:
+        raise Refuse(f"outcome_mismatch: the YAML says {stated}, the facts say {recorded}")
+    notes.append(f"facts block intact; outcome {recorded} at cutoff {cutoff}")
+    if final:
+        rows = facts_tool.task_rows(task_text)
+        last = rows[-1].row_id if rows else None
+        if cutoff != last:
+            raise Refuse(f"facts_stale: the facts cutoff is {cutoff}, the last row is {last}")
+
+    residue = facts_tool.residue_state(text)
+    if residue == "missing":
+        raise Refuse("residue_missing")
+    if residue == "hand_edited":
+        raise Refuse("residue_hand_edited")
+    if residue != "ok" and require_residue:
+        raise Refuse("residue_pending: run RESIDUE_FILL (H2-3d)")
+    if final:
+        ledger = facts_tool.find_block(text, facts_tool.RESIDUE_BEGIN, facts_tool.RESIDUE_END_RE)
+        open_items = [
+            item.path
+            for item in (facts_tool.parse_residue(ledger.body(text)) if ledger is not None else [])
+            if item.fate == "remove-at COMMIT"
+        ]
+        if open_items:
+            raise Refuse(f"residue_unresolved: run RESIDUE_FINAL (H2-6) for {open_items}")
+    notes.append(f"residue ledger {residue}")
+    # human-decision-protocol.md §6: the stage logs hold the one record of each decision.
     if decision_sources_paths:
         notes.append(check_decisions_log(decision_sources_paths, decision_issue))
     return notes
@@ -2032,6 +2356,12 @@ def run(args: argparse.Namespace) -> list[str]:
             args.max_review_rounds,
         )
 
+    if getattr(args, "require_residue", False) and not args.reflection:
+        raise Usage(
+            "--require-residue checks the residue ledger of a v3 reflection; pass "
+            "--reflection PATH."
+        )
+
     if (args.decision_source or args.decision_issue) and not args.reflection:
         raise Usage(
             "--decision-source/--decision-issue read the stage logs of a closeout and "
@@ -2051,6 +2381,8 @@ def run(args: argparse.Namespace) -> list[str]:
                 "a known-issues file passed with --decision-source."
             )
         text = read_text(args.reflection, "reflection")
+        # A v3 reflection may name its --task (else its plan_source gives it), and
+        # H2-3d adds --require-residue (MEU-982).
         return check_reflection(
             text,
             args.reflection,
@@ -2058,6 +2390,8 @@ def run(args: argparse.Namespace) -> list[str]:
             args.reflection_schema,
             args.decision_source,
             args.decision_issue,
+            task=getattr(args, "task", None),
+            require_residue=bool(getattr(args, "require_residue", False)),
         )
 
     # handoff family
@@ -3090,6 +3424,8 @@ def _stage_reflection_decisions(run: _StageRun) -> str | None:
         sources.append(str(grouping))
     check_linked_records(sources, args.issue or None, getattr(args, "ledger_db", None))
     reflection = str(args.reflection)
+    # V3_CONTRACT: each stage is structural or later, so a v3 reflection needs its
+    # residue ledger; the final stage adds the facts_stale and residue_unresolved checks.
     check_reflection(
         read_text(reflection, "reflection"),
         reflection,
@@ -3097,6 +3433,9 @@ def _stage_reflection_decisions(run: _StageRun) -> str | None:
         str(args.reflection_schema),
         sources,
         args.issue or None,
+        task=getattr(args, "task", None),
+        require_residue=True,
+        final=run.stage == "final",
     )
     return None
 
@@ -5343,6 +5682,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reflection")
     p.add_argument("--reflection-template")
     p.add_argument("--reflection-schema")
+    p.add_argument(
+        "--require-residue",
+        action="store_true",
+        help="a v3 reflection-only check that needs the filled residue ledger (H2-3d)",
+    )
     p.add_argument(
         "--decision-source",
         action="append",

@@ -3,7 +3,7 @@ date: "{YYYY-MM-DD}"
 project: "{project-slug}"
 meus: ["{MEU-ID-1}", "{MEU-ID-2}"]
 plan_source: "docs/execution/plans/{YYYY-MM-DD}-{project-slug}/implementation-plan.md"
-template_version: "2.0"
+template_version: "3.0"
 ---
 
 # {YYYY-MM-DD} Meta-Reflection
@@ -11,6 +11,36 @@ template_version: "2.0"
 > **Date**: {YYYY-MM-DD}
 > **MEU(s) Completed**: {list}
 > **Plan Source**: {plan path}
+
+---
+
+## Session Facts
+
+<!-- FACTS_FILL writes this block from the records: task.md, the gate runs, the review
+     files, the transcripts and git. Do not edit the block by hand. The end marker holds the
+     SHA-256 of the block body, and the validator refuses a changed block.
+     Command: tools/reflection_facts.py fill --repo . --plan {plan dir} --reflection {this file} --cutoff H2-2 --gate-root {gate-run root} --transcripts {transcript folder} --handoffs .agent/context/handoffs -->
+
+<!-- facts:begin v1 -->
+
+## Efficiency Metrics
+
+| Metric | Value |
+|---|---|
+| Outcome | _filled by FACTS_FILL_ |
+| Gate runs | _filled by FACTS_FILL_ |
+| Gate failed checks | _filled by FACTS_FILL_ |
+| Gate duration (s) | _filled by FACTS_FILL_ |
+| Gate rerun reasons | _filled by FACTS_FILL_ |
+| Review rounds | _filled by FACTS_FILL_ |
+| Review findings | _filled by FACTS_FILL_ |
+| Time (min) | _filled by FACTS_FILL_ |
+| Rework reruns | _filled by FACTS_FILL_ |
+| Total tool calls | _filled by FACTS_FILL_ |
+| Compactions (auto/manual) | _filled by FACTS_FILL_ |
+| Commits | _filled by FACTS_FILL_ |
+| Prompt→commit time | _filled by FACTS_FILL_ |
+<!-- facts:end sha256=unfilled -->
 
 ---
 
@@ -59,6 +89,59 @@ template_version: "2.0"
     <!-- Delegation via `.agent/skills/subagent-delegation/SKILL.md` ({{PROJECT_NAME}}-builder / {{PROJECT_NAME}}-verifier). -->
     _Answer here_
 
+### Session Questions
+
+<!-- Answer each question. The facts and the residue blocks hold the numbers, so write
+     only what the script cannot know. Write "None." when a question has no case. -->
+
+1. **Residue ledger after cleanup:** each item outside the repo, with path, owner and fate (removed / left / handed over).
+   <!-- The Residue Ledger holds the items and their fates. Write the reason for each "left" item. -->
+   _Answer here_
+
+2. **Time with units, by bucket:** active, waiting on gates, waiting on review, waiting on the human, rework.
+   <!-- The Time Record holds the buckets. Write what caused the rework. -->
+   _Answer here_
+
+3. **Gate record filled from `gate.json`:** runs, passes and the reason for each rerun.
+   <!-- The Gate Record holds the runs and the passes. Write the reason for each rerun. -->
+   _Answer here_
+
+4. **Parallel or targeted runs:** what ran serially or in full that could have run in parallel or targeted.
+   _Answer here_
+
+5. **Per review finding:** materiality, fix cost, and whether its fix produced the next finding.
+   _Answer here_
+
+6. **Changes after approval:** what changed after the plan was approved, and why.
+   _Answer here_
+
+7. **Other lanes:** which lanes blocked this session, and which lanes this session harmed.
+   _Answer here_
+
+8. **Secrets:** did any secret reach a transcript, a receipt or a commit?
+   _Answer here_
+
+9. **Synthetic vs real evidence:** which evidence came from fixtures or replays, not from the real binary or data.
+   _Answer here_
+
+10. **Human interaction:** what was asked, how long the answer took, and whether the question was needed.
+    _Answer here_
+
+11. **Rule destination and supersession:** where the rule will live, and which earlier rule it replaces.
+    <!-- Example: UF3 RULE-4 vs AG3 RULE-1. -->
+    _Answer here_
+
+12. **New harness conflicts only:** list only conflicts not already recorded.
+    _Answer here_
+
+13. **Overturned explanations:** which causal explanation later evidence proved wrong, and did the session update the records?
+    <!-- Example: S17 first blamed a killed child process. The cause was a file-name defect that recurred. -->
+    _Answer here_
+
+14. **Falsifiable check:** what later observation would show the claimed improvement worked or failed.
+    <!-- Example: PE9 reported zero watchdog activations. That shows no activation. It does not show time saved. -->
+    _Answer here_
+
 ### Decisions Log
 
 <!-- A short list of the choices that the agent made without asking and that someone could
@@ -91,22 +174,32 @@ template_version: "2.0"
 
 ## Next Session Design Rules
 
+<!-- DESTINATION: AGENTS.md, GUARDRAILS.md, TASK-TEMPLATE.md, PLAN-TEMPLATE.md,
+     reflection TEMPLATE.md, workflow <path>, skill <path>, tool <path>, KI <id>, memory or none.
+     SUPERSEDES: <reflection file>#RULE-<n>, or none. -->
+
 ```
 RULE-1: {description}
 SOURCE: {signal}
 EXAMPLE: {before → after}
+DESTINATION: {where the rule will live}
+SUPERSEDES: {reflection file}#RULE-{n} or none
 ```
 
 ```
 RULE-2: {description}
 SOURCE: {signal}
 EXAMPLE: {before → after}
+DESTINATION: {where the rule will live}
+SUPERSEDES: {reflection file}#RULE-{n} or none
 ```
 
 ```
 RULE-3: {description}
 SOURCE: {signal}
 EXAMPLE: {before → after}
+DESTINATION: {where the rule will live}
+SUPERSEDES: {reflection file}#RULE-{n} or none
 ```
 
 ---
@@ -122,25 +215,14 @@ EXAMPLE: {before → after}
 
 ---
 
-## Efficiency Metrics
+## Residue Ledger
 
-| Metric | Value |
-|--------|-------|
-| Total tool calls | ___ |
-| Time to first green test | ___ |
-| Tests added | ___ |
-| Codex findings | ___ |
-| Handoff Score (X/7) | ___ |
-| Rule Adherence (%) | ___ |
-| Prompt→commit time | ___ |
-| Compactions (auto/manual) | ___ (___/___) |
+<!-- RESIDUE_FILL writes this block at H2-3d, and RESIDUE_FINAL completes it at H2-6.
+     Do not edit the block by hand. One row per own item: path, owner and fate. -->
 
-### Rules Sampled for Adherence Check
-
-| Rule | Source | Followed? |
-|------|--------|-----------|
-| _{rule description}_ | AGENTS.md §X | Yes/No |
-| _{rule description}_ | AGENTS.md §X | Yes/No |
+<!-- residue:begin -->
+pending H2-3d
+<!-- residue:end sha256=pending -->
 
 ---
 
@@ -171,7 +253,7 @@ conflicts: []       # log instruction conflicts; do NOT leave empty if any rule 
 note: ""
 # --- Anti-bloat / honesty nudges (AC-3.1/3.2) — fill these in, don't leave default ---
 slim_candidate: []        # ≥1 section/rule that felt over-weight, redundant, or relocatable this session
-overthinking_observed: false  # true if you over-edited correct output or manufactured low-value findings
+# overthinking_observed: true  # add only when you over-edited correct output or manufactured low-value findings
 # Optional structured signals (AC-2.2/2.3) — populate when a review loop ran:
 # review_churn:
 #   rounds_to_approval: { plan: 0, execution: 0 }

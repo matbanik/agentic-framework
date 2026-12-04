@@ -704,12 +704,22 @@ def test_powershell_side_knows_the_policy() -> None:
 
 
 def test_template_gains_rows_h2_3a_to_h2_3c() -> None:
-    """AC-J.5: rows H2-3a, H2-3b and H2-3c follow H2-3 and precede H2-4."""
+    """AC-J.5: rows H2-3a, H2-3b and H2-3c follow H2-3 and precede H2-4.
+
+    The reflection loop v3 (MEU-982) adds row H2-3d between H2-3c and H2-4.
+    """
     names = list(_template_rows())
-    for name in ("H2-3", "H2-3a", "H2-3b", "H2-3c", "H2-4", "H2-5"):
+    for name in ("H2-3", "H2-3a", "H2-3b", "H2-3c", "H2-3d", "H2-4", "H2-5"):
         assert name in names, (name, names)
     index = names.index("H2-3")
-    assert names[index : index + 5] == ["H2-3", "H2-3a", "H2-3b", "H2-3c", "H2-4"], names
+    assert names[index : index + 6] == [
+        "H2-3",
+        "H2-3a",
+        "H2-3b",
+        "H2-3c",
+        "H2-3d",
+        "H2-4",
+    ], names
 
 
 def _old_route(text: str, where: str) -> str:

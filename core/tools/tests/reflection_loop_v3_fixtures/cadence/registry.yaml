@@ -1,0 +1,23 @@
+# A synthetic registry for the CADENCE tests (MEU-983).
+# gate_alpha and gate_alpha_strict make the drifted id "gate" ambiguous: it has two targets.
+sections:
+  - section_id: core_rule
+    priority: P0
+    safety: true
+    auto_prune: false
+  - section_id: rare_rule
+    priority: P2
+    safety: false
+    auto_prune: true
+  - section_id: thin_rule
+    priority: P2
+    safety: false
+    auto_prune: true
+  - section_id: gate_alpha
+    priority: P2
+    safety: false
+    auto_prune: true
+  - section_id: gate_alpha_strict
+    priority: P2
+    safety: false
+    auto_prune: true

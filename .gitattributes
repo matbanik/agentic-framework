@@ -18,3 +18,9 @@ core/.claude/hooks/*.py text eol=lf
 # The credits launcher pins the SHA-256 of the operator policy and refuses a policy whose text is
 # not LF (policy_hash_mismatch), so the policy checks out LF too.
 core/.agent/skills/claude-credits/templates/operator-policy.md text eol=lf
+
+# The reflection loop v3 tests compare bytes of the example reflection and of their fixtures
+# with LF text. A CRLF checkout (core.autocrlf=true) changes those bytes, so these files
+# check out LF too.
+core/templates/REFLECTION-EXAMPLE-v3.md text eol=lf
+core/tools/tests/reflection_loop_v3_fixtures/** text eol=lf

@@ -1,0 +1,27 @@
+---
+date: "@DATE@"
+project: "fixture-@N@"
+template_version: "3.0"
+---
+
+# Fixture reflection @N@
+
+A reflection of a CADENCE corpus. The test replaces @DATE@, @N@ and @EXTRA@.
+
+## Instruction Coverage
+
+```yaml
+schema: v1
+session:
+  id: fixture-@N@
+  task_class: tdd
+  outcome: success
+sections:
+  - { id: core_rule, cited: true, influence: 2 }
+  - { id: rare_rule, cited: @RARE_CITED@, influence: 0 }
+@EXTRA@
+loaded: { workflows: [], roles: [], skills: [], refs: [] }
+decisive_rules: []
+conflicts: []
+note: fixture
+```

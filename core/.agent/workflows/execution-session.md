@@ -46,7 +46,7 @@ Run the `/create-plan` workflow (`.agent/workflows/create-plan.md`). This replac
 
 ### 2. Check Previous Reflections
 
-Read the most recent reflection file from `docs/execution/reflections/` (sort by `LastWriteTime` descending to find the latest, since multiple same-day reflections sort by slug). Apply any rules from its "Next Session Design Rules" section to today's planning. Call out which rules you're applying so the human can verify.
+Find the reflections of the same work: `python tools/linked_reflection.py pick --repo . --plan docs/execution/plans/<slug> *> {{RECEIPTS_DIR}}/linked-reflections.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/linked-reflections.txt; exit $code`. The tool ranks the reflections by plan, then by shared MEU ids, then by grouping file, and prints at most 3 `linked` lines. It reads the frontmatter and never the file time. Read each `linked` file and apply the rules of its "Next Session Design Rules" section to today's work. `linked_none` means that no earlier rules apply. Call out which rules you're applying so the human can verify.
 
 ### 3. Planning Phase (PLANNING Mode)
 
@@ -273,7 +273,22 @@ When every machine rung is rate-limited or unavailable, this loop does not fall 
 
 After validation has completed for the project's MEU handoff set, create the reflection file at `docs/execution/reflections/{YYYY-MM-DD}-{project-slug}-reflection.md`.
 
-> **Start from** [`.agent/templates/REFLECTION-TEMPLATE.md`](file:///{{PROJECT_ROOT}}/.agent/templates/REFLECTION-TEMPLATE.md) (v2.0)
+> **Start from** [`.agent/templates/REFLECTION-TEMPLATE.md`](file:///{{PROJECT_ROOT}}/.agent/templates/REFLECTION-TEMPLATE.md) (v3, `template_version: "3.0"`).
+> The v3 example is `docs/execution/reflections/EXAMPLE-v3.md`.
+
+A v3 reflection has three parts that v2 does not have:
+- **`## Session Facts`**: `FACTS_FILL` (`tools/reflection_facts.py fill`) writes this block from the
+  records at H2-2 (`--cutoff H2-2`), and again at H2-6 after the `COMMIT` land (`--cutoff H2-6`).
+  Do not edit the block by hand. The end marker holds the SHA-256 of the block body.
+- **`### Session Questions`**: 14 questions. Write only what the facts and the residue blocks
+  cannot hold.
+- **`## Residue Ledger`**: `RESIDUE_FILL` writes this block at H2-3d, and `RESIDUE_FINAL` completes
+  it at H2-6. Do not edit the block by hand.
+
+The v3 template has no Rule Adherence self-score, because the facts block holds the measured values.
+An old reflection with `template_version: "2.0"`, or with no `template_version` key, stays v2.
+The validators read it with the v2 markers, which include `Rule Adherence`. Do not change an old
+reflection to v3.
 
 Structure the reflection with these sections:
 
@@ -314,6 +329,8 @@ Append a row to `docs/execution/metrics.md` using the existing table format:
 ```
 
 The columns are: Date, MEU(s), Tool Calls, Time to First Green, Tests Added, Codex Findings, Handoff Score (X/7), Rule Adherence (%), Prompt→Commit (min), Notes.
+
+For a v3 reflection, write `retired (v3)` in the Handoff Score and Rule Adherence cells.
 
 ### 6. Notify Human
 
