@@ -1,5 +1,5 @@
 diff --git a/core/GUARDRAILS.md b/core/GUARDRAILS.md
-index 17c1058..445aa57 100644
+index 17c1058..c8d4eaf 100644
 --- a/core/GUARDRAILS.md
 +++ b/core/GUARDRAILS.md
 @@ -8,7 +8,7 @@ After writing plan/task artifacts, auto-dispatch `/plan-critical-review`; do not
@@ -7,7 +7,7 @@ index 17c1058..445aa57 100644
  **EGRESS_PRECEDENCE:** PROFILE C1/C2/C3b or E5 may forbid external dispatch. Stop for B4's named human reviewer; do not prepare a provider web-prompt. This is not a SIGN 1 violation. If egress is allowed but CLI unavailable, use the dispatch skill's human-handoff path. Neither case permits self-review.
  
 -After independent approval, follow `plan_to_exec_gate` in `.agent/docs/harness-profiles.md`: `reviewer-auto` continues; `human` requires explicit user authorization. Unknown harnesses default to human. Existing execution authorization is sufficient; do not ask again.
-+After independent approval, follow `plan_to_exec_gate` in `.agent/docs/harness-profiles.md`: `reviewer-auto` continues; `human` requires explicit user authorization, which a verified `run_parameters` grant `exec_start` in `task.md` gives in advance (`create-plan.md` §5d commits the plan, or records `PC` not applicable under `commit_plan: false`, and Step 6 continues in the same turn; the §5 loop and its round cap are unchanged). Unknown harnesses default to human. Existing execution authorization is sufficient; do not ask again.
++After independent approval, follow `plan_to_exec_gate` in `.agent/docs/harness-profiles.md`: `reviewer-auto` continues; `human` requires explicit user authorization, which a verified `run_parameters` grant `exec_start` in `task.md` gives in advance (`create-plan.md` §5d commits the plan, or records `PC` not applicable under `commit_plan: false`, and Step 6 continues in the same turn; the §5 loop and its round cap are unchanged). Unknown harnesses default to human. Existing execution authorization is sufficient; do not ask again. The classification record of a small session is not a plan-review verdict and never gives `exec_start`: on every harness, `reviewer-auto` included, a small session takes the `human` branch above and waits for the user's "proceed" or a verified `exec_start` grant.
  
  Planning may run a **plan-local read-only verifier** writing only under `{{RECEIPTS_DIR}}`, without repo mutation or product-suite execution. Prove its negative case. Remove unrunnable gate claims rather than refine untested prose; see `.agent/docs/verification-principles.md` V4.
  

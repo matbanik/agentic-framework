@@ -252,6 +252,7 @@ Where it lives:
 | Execution | The MEU handoff's `## Decision Log` — a fenced `decision_log:` YAML block with the same entry shape, or exactly `None.` (`meu-handoff.md`, `.agent/templates/HANDOFF-TEMPLATE.md`) — and the `[B]` row's `Decision:` line when a row is held |
 | Triage | The issue's `enrichment.decision_log` list in `known-issues.yaml` (`issue-triage.md` §3.5) — `enrichment` is the only per-issue field that survives `issue_triage.py triage` regenerating `triage-output.yaml`, so the log is never written to `triage-output.yaml` directly |
 | Grouping | The grouping file's `## 8. Open Decisions` canonical table (`session-grouping.md` row 8): each D-row a brief, Resolution `autonomous` / `human` / `open`. The closeout reads each row with stage `grouping`. |
+| Small-session classification | One row of the run-store decision ledger (`tools/orch_store.py ledger-add`, stage `small-session`), written by the orchestrator's decision session before the session's first job. The plan names its `L-n` id under its Status line. It applies the ruled small-session policy, so the plan's `## Decision Log` gets no entry for it |
 | Closeout | The reflection's `### Decisions Log` (under Execution Trace) is a short list. It holds the choices that the agent made without asking and that someone could want to reverse. Each entry is one line with a link to the full entry in the stage log. `None.` is valid. A human ruling, a grouping row or an applied ruling does not go on the list. |
 
 `tools/validate_closeout_artifacts.py --reflection … --decision-source {plan} --decision-source
@@ -281,6 +282,21 @@ entry's `mandatory:` list. The reasoning starts with `Handed to the agent: USER_
 carries the same tag. The hand-over covers one set only, and only an item with no M hit or with
 M-3, M-5, M-6 or M-8; every other item of §4a stays the human's. One line from the human
 overturns it.
+
+### Small session
+
+The orchestrator's decision session classifies a candidate small session before the session's first job. The worker never writes or edits the record. The classification applies the ruled small-session policy (`GUARDRAILS.md` SIGN 1), so it is not a new M-11 decision.
+
+The record is one `ledger-add` row: stage `small-session`, chosen `small`, m_class `M-11` (the class of the review step that the ruled policy lets the session skip), the `human_message_reference` of the ruling, and one `evidence` item with a reason for each judged condition:
+
+4. The size label is small or small-to-medium.
+5. No operation destroys data.
+6. The work is not security-sensitive (authentication, encryption, an access guard).
+7. The work does not change the semantics of stored domain data.
+8. The work does not change concurrency or a lifecycle.
+9. The work has no contract across more than one boundary.
+
+Code decides conditions 1 to 3 (product source and its tests only; no pinned file and no governance path; no migration file). At admission the screen reads the declared write set. At C4 it reads the worker's own changes: the diff from the clone's parent to the end of C3, less the session's own plan folder, handoff, review files and reflection. C4 runs the screen before it writes the status and issue records. A scope change or a return to planning overturns the row (`ledger-overturn <L-n> --to plan-review`), and the session goes to the plan review.
 
 ---
 

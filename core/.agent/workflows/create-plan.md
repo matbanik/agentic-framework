@@ -390,6 +390,8 @@ If ANY check fails, fix the plan before presenting in Step 5.
 > `plan_to_exec_gate == human` (Claude Code, Cursor, headless, or UNKNOWN — the
 > conservative default; see `.agent/docs/harness-profiles.md`), Step 5c's auto-continue
 > is disabled — see Step 5c for the exact rule.
+>
+> **Small session:** a session with a classification record (`GUARDRAILS.md` SIGN 1, `human-decision-protocol.md` §6, Small session) skips Steps 5a–5b. Run `rtk proxy uv run python tools/orch_store.py exemption-show --db <store> --campaign <id> --session <id> > {{RECEIPTS_DIR}}/<slug>/exemption.txt 2>&1`, then read the receipt. It holds `exemption_ok ledger=<L-n>` only for a classified session whose record is older than its first job. Go to Step 5c with that line. No step writes a verdict file.
 
 After generating the plan in Step 4, immediately dispatch it for critical review — unless PROFILE EGRESS_PRECEDENCE forbids external dispatch, in which case stop for B4's named human reviewer (that stop is **not SIGN 1**; self-review remains prohibited):
 
@@ -479,7 +481,7 @@ Get-Content .agent/context/handoffs/{plan-folder-name}-plan-critical-review.md *
 
 #### 5c. Continue After Approval (Capability-Flag-Conditional)
 
-When the reviewer returns `approved`:
+When the reviewer returns `approved`, or a small session holds its `exemption_ok` line (Step 5; item 1 then prints `Small session: exemption_ok ledger=<L-n>`):
 
 1. Present a brief summary to the user (not a HARD STOP — informational only):
    ```
@@ -505,7 +507,7 @@ When the reviewer returns `approved`:
      `PC` and then ends the turn at this gate. A plan with no `run_parameters` block, or a
      `manual` one, keeps this gate unchanged.
    - **`plan_to_exec_gate == reviewer-auto`** (only the legacy Antigravity *driver* profile, dormant — the host does not set this flag):
-     Auto-continue to Step 6 below. No human confirmation required.
+     Auto-continue to Step 6 below. No human confirmation required. A small session never auto-continues: it takes the `human` branch above on every harness.
 
    Branch on the **flag**, never on the harness name — a harness with no profile row
    inherits the safe `human` default. See `GUARDRAILS.md` SIGN 1 and `AGENTS.md`
@@ -513,13 +515,13 @@ When the reviewer returns `approved`:
 
 #### 5d. Commit the approved plan (PC)
 
-Runs once, after the final §5 `approved` (never per round), before any execution admission,
+Runs once, after the final §5 `approved` or a small session's `exemption_ok` line (never per round), before any execution admission,
 and also under `exec_after_plan: false`. A plan whose `task.md` has no `PC` row skips this
 step.
 
 1. **`commit_plan: true`:** write the `PC` manifest, which lists each path with the blob the
    commit carries: the plan folder (`implementation-plan.md`, `task.md`, `artifacts/`), the
-   plan-critical-review handoff, and the grouping tracker row flip. Reserve `plan_commit`
+   plan-critical-review handoff (a small session has none, and its manifest leaves it out), and the grouping tracker row flip. Reserve `plan_commit`
    (`tools/run_parameters.py reserve`), then run `tools/commit_batch.py` in exact-scope mode
    under `{{PROJECT_NAME_UPPER}}_COMMIT_GRANT=<op id>`: one `docs(plan): …` commit on the current branch,
    staged from the manifest blobs, never from the working tree, so another lane's hunks in a
@@ -528,7 +530,7 @@ step.
 2. **`commit_plan: false`:** mark `PC` `[x] n/a`.
 3. **`exec_after_plan: true` with a verified `exec_start` grant:** reserve `exec_start`, set
    `status: "in_progress"` in both plan files, write the tracker note
-   `plan APPROVED R<n>; PC <commit or n/a>; executing per <authorization>`, then continue to
+   `plan APPROVED R<n>; PC <commit or n/a>; executing per <authorization>` (a small session writes `plan SMALL <L-n>` in place of `plan APPROVED R<n>`), then continue to
    §5g and Step 6 (or return to `execution-session.md` Step 4) in the same turn.
 4. **Otherwise:** present the verdict and end the turn at the §5c human gate. Execution starts
    on the user's next explicit chat message (`/execution-session` or "proceed"), which

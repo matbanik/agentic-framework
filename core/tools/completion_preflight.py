@@ -56,13 +56,26 @@ stop gate call it. A task that holds C rows together with a legacy closeout row
 ``closeout_format_mixed``. The checks read the format first: a ``c5`` task uses the
 pending sets ``C_PENDING_SETS``, a legacy task ``PENDING_SETS``, and a mixed task fails
 ``task_rows`` with the refusal.
+
+The small session adds two library checks that the closeout validator re-exports.
+``check_plan_review`` accepts a plan whose ``{plan}-plan-critical-review.md`` exists,
+and accepts a plan with no such file only when the run-store verb ``exemption-show``
+(``tools/orch_store.py``, ``EXEMPTION``) prints ``exemption_ok`` for the session; that
+verb is the one exemption check, so this module calls it as a process and reads no
+store itself. ``screen_paths`` is ``SCREEN_RULE``: the changed paths that a small
+session may hold (product source and tests, its own plan folder, handoff and
+reflection, and at C4 its own execution review). The orchestrator screens the declared
+write set at admission with it, and the closeout screens the worker's own changes at C4.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
+import subprocess
 import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -162,6 +175,29 @@ STAGE_GATE = {"structural": "armed", "readiness": "armed", "final": "released:do
 STAGE_CHECK_IDS = (*CHECK_IDS, "plan_task_status")
 
 PLAN_FILE = "implementation-plan.md"
+
+#: The plan-review file of a plan: ``{plan}`` and this suffix, under ``HANDOFFS_DIR``.
+PLAN_REVIEW_SUFFIX = "-plan-critical-review.md"
+#: The execution-review file of a plan: ``{plan}`` and this suffix, under ``HANDOFFS_DIR``.
+EXECUTION_REVIEW_SUFFIX = "-implementation-critical-review.md"
+#: The run-store tool whose ``exemption-show`` verb is the one exemption check.
+STORE_TOOL = Path(__file__).resolve().parent / "orch_store.py"
+#: The one answer of ``exemption-show`` that exempts a plan from its plan review.
+EXEMPTION_OK = "exemption_ok"
+#: How long the ``exemption-show`` process may run before the check refuses.
+EXEMPTION_TIMEOUT_S = 60
+
+#: ``SCREEN_RULE``: the roots of product source and its tests, which pass.
+SCREEN_PRODUCT_ROOTS = ("packages/", "ui/", "tests/")
+#: The tool and harness roots, which fail with the reason ``governed_root:<root>``.
+SCREEN_GOVERNED_ROOTS = (".claude/", "tools/", ".github/")
+#: The top-level policy files, which fail with the reason ``governance:<file>``.
+SCREEN_GOVERNANCE_FILES = ("AGENTS.md", "GUARDRAILS.md")
+#: A path with this component is a migration and fails with the reason ``migration``.
+SCREEN_MIGRATIONS = "migrations"
+#: The root of the agent records; a path under it that is not a record of the session
+#: fails with the reason ``agent_path``.
+SCREEN_AGENT_ROOT = ".agent/"
 
 REVIEW_MARKERS = ("verdict:", "findings_count:", "Finding|Severity")
 HANDOFF_MARKERS = (
@@ -309,7 +345,86 @@ def build_parser() -> _Parser:
         choices=STAGES,
         help="check one closeout stage instead of done (not with --json)",
     )
+    parser.add_argument(
+        "--plan-review",
+        action="store_true",
+        help="check only the plan review or its exemption",
+    )
+    parser.add_argument("--store", help="the run store of the exemption check")
+    parser.add_argument("--campaign", help="the campaign of the exemption check")
+    parser.add_argument("--session", help="the session of the exemption check")
+    parser.add_argument("--repo", help="the repository of the campaign charter")
+    parser.add_argument(
+        "--timeout-s",
+        type=_timeout_value,
+        default=None,
+        help=f"the exemption-show limit in seconds (default {EXEMPTION_TIMEOUT_S})",
+    )
     return parser
+
+
+def _timeout_value(text: str) -> float:
+    """A ``--timeout-s`` value: a finite number above 0."""
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"not a number above 0: {text!r}")
+    return value
+
+
+def _review_token(reason: str) -> str:
+    """The refusal token of a plan-review reason (``--plan-review``).
+
+    The token is the first word of the ``exemption-show`` answer when the reason holds
+    one, else the first word of the reason, without a last ``:``.
+    """
+    marker = "and no exemption: "
+    head, found, answer = reason.partition(marker)
+    text = answer if found else head
+    words = text.split()
+    return words[0].rstrip(":") if words else "plan_review_bad"
+
+
+def _plan_review_main(parser: _Parser, args: argparse.Namespace) -> int:
+    """``--plan-review``: check only the plan review; write one JSON line.
+
+    Exit 0 with ``{"ok": true}``, or exit 1 with ``{"ok": false, "token", "detail"}``.
+    A missing store, campaign or session, or ``--json`` or ``--stage``, exits 2.
+    """
+    if args.json or args.stage is not None:
+        parser.error("--plan-review does not take --json or --stage")
+    absent = [
+        flag
+        for flag, value in (
+            ("--store", args.store),
+            ("--campaign", args.campaign),
+            ("--session", args.session),
+        )
+        if not value
+    ]
+    if absent:
+        parser.error("--plan-review needs " + ", ".join(absent))
+    try:
+        tree, plan_dir = resolve_plan(args.tree, args.plan)
+    except (UsageError, OSError) as exc:
+        emit({"ok": False, "missing": [], "error": f"usage: {exc}"})
+        return EXIT_USAGE
+    reason = check_plan_review(
+        tree,
+        plan_dir.name,
+        db=Path(args.store),
+        campaign=args.campaign,
+        session=args.session,
+        repo=None if args.repo is None else Path(args.repo),
+        timeout_s=args.timeout_s,
+    )
+    if reason is None:
+        emit({"ok": True})
+        return EXIT_OK
+    emit({"ok": False, "token": _review_token(reason), "detail": reason})
+    return EXIT_MISSING
 
 
 def resolve_plan(tree_arg: str, plan_arg: str) -> tuple[Path, Path]:
@@ -516,6 +631,208 @@ def check_review(path: Path) -> str | None:
     return None if last.lower() == "approved" else f"last verdict is {last or 'empty'}"
 
 
+def _plan_slug_fault(plan: str) -> str | None:
+    """Why ``plan`` is not one plan folder name, or None when it is one."""
+    if not plan or plan in (".", "..") or "/" in plan or "\\" in plan:
+        return f"plan_slug_bad: {plan!r} is not one plan folder name"
+    return None
+
+
+def _exemption_show(
+    db: Path,
+    campaign: str,
+    session: str,
+    repo: Path | None,
+    timeout_s: float | None = None,
+) -> str | None:
+    """Run ``orch_store.py exemption-show``; None on ``exemption_ok``, else why not.
+
+    The verb opens the store read only. Only exit 0 with a first stdout line whose first
+    word is ``exemption_ok`` exempts; any other answer, a timeout or a process that does
+    not start is the reason that the check refuses. ``timeout_s`` limits the process
+    (None: ``EXEMPTION_TIMEOUT_S``).
+    """
+    limit = EXEMPTION_TIMEOUT_S if timeout_s is None else timeout_s
+    command = [
+        sys.executable,
+        str(STORE_TOOL),
+        "exemption-show",
+        "--db",
+        str(db),
+        "--campaign",
+        campaign,
+        "--session",
+        session,
+    ]
+    if repo is not None:
+        command += ["--repo", str(repo)]
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    try:
+        done = subprocess.run(
+            command,
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            timeout=limit,
+        )
+    except subprocess.TimeoutExpired:
+        return f"exemption_check_timeout: exemption-show ran over {limit:g} s"
+    except OSError as exc:
+        return f"exemption_check_failed: {exc}"
+    lines = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+    first = lines[0] if lines else ""
+    if done.returncode == EXIT_OK and first.split(" ", 1)[0] == EXEMPTION_OK:
+        return None
+    if first:
+        return first
+    errors = [line.strip() for line in done.stderr.splitlines() if line.strip()]
+    tail = errors[-1] if errors else "no output"
+    return f"exemption_check_failed: exemption-show exited {done.returncode}: {tail}"
+
+
+def check_plan_review(
+    tree: Path,
+    plan: str,
+    *,
+    db: Path | str | None = None,
+    campaign: str | None = None,
+    session: str | None = None,
+    repo: Path | None = None,
+    timeout_s: float | None = None,
+) -> str | None:
+    """Return why the plan review fails, or None when it is present or exempted.
+
+    The review is present when ``{plan}-plan-critical-review.md`` exists under ``tree``'s
+    ``HANDOFFS_DIR``. With no such file the plan passes only under ``EXEMPTION``:
+    ``exemption-show`` on the store ``db``, the ``campaign`` and the
+    ``session`` prints ``exemption_ok`` (``repo`` names the repository of the campaign
+    charter; when None, the verb's own repository). A plan with no file and no exemption
+    asked for is refused as before, and so is a partial exemption request.
+    ``timeout_s`` limits the ``exemption-show`` process (None: ``EXEMPTION_TIMEOUT_S``).
+    """
+    fault = _plan_slug_fault(plan)
+    if fault is not None:
+        return fault
+    name = f"{plan}{PLAN_REVIEW_SUFFIX}"
+    if (tree / HANDOFFS_DIR / name).is_file():
+        return None
+    if db is None and campaign is None and session is None:
+        return f"no file {name}, and no small-session exemption was asked for"
+    if db is None or not campaign or not session:
+        return (
+            f"no file {name}; the exemption check needs the store, the campaign and "
+            "the session"
+        )
+    answer = _exemption_show(Path(db), campaign, session, repo, timeout_s)
+    return None if answer is None else f"no file {name}, and no exemption: {answer}"
+
+
+def _screen_path_fault(path: str) -> str | None:
+    """Why ``path`` is not a repository-relative POSIX path, or None when it is one."""
+    parts = path.split("/")
+    if (
+        not path
+        or "\\" in path
+        or path.startswith("/")
+        or ":" in parts[0]
+        or any(part in ("", ".", "..") for part in parts[:-1])
+        or parts[-1] in (".", "..")
+    ):
+        return "path_bad"
+    return None
+
+
+def _session_record(path: str, plan: str, *, review: bool) -> bool:
+    """True when ``path`` is a record of the session of ``plan`` that the screen passes.
+
+    The records are the plan folder, the handoff (``{plan}-handoff.md`` or
+    ``{plan}-<MEU>-handoff.md``), the reflection and, with ``review``, the execution
+    review.
+    """
+    if path.startswith(f"{PLANS_DIR.as_posix()}/{plan}/"):
+        return True
+    if path == f"{REFLECTIONS_DIR.as_posix()}/{plan}-reflection.md":
+        return True
+    handoffs = f"{HANDOFFS_DIR.as_posix()}/"
+    if not path.startswith(handoffs):
+        return False
+    name = path.removeprefix(handoffs)
+    if name == f"{plan}-handoff.md":
+        return True
+    if review and name == f"{plan}{EXECUTION_REVIEW_SUFFIX}":
+        return True
+    middle = name.removeprefix(f"{plan}-").removesuffix("-handoff.md")
+    return (
+        name.startswith(f"{plan}-")
+        and name.endswith("-handoff.md")
+        and MEU_ID_RE.fullmatch(middle) is not None
+    )
+
+
+def _pinned(path: str, pins: Sequence[str]) -> str | None:
+    """The pin that ``path`` hits (equal, or under a pinned folder ``…/``), or None."""
+    for pin in pins:
+        if path == pin or (pin.endswith("/") and path.startswith(pin)):
+            return pin
+        if path.endswith("/") and pin.startswith(path):
+            return pin
+    return None
+
+
+def _screen_reason(
+    path: str, pins: Sequence[str], plan: str, *, review: bool
+) -> str | None:
+    """The ``SCREEN_RULE`` reason that ``path`` fails with, or None when it passes."""
+    if _screen_path_fault(path) is not None:
+        return "path_bad"
+    pin = _pinned(path, pins)
+    if pin is not None:
+        return f"pinned:{pin}"
+    if SCREEN_MIGRATIONS in path.rstrip("/").split("/"):
+        return "migration"
+    if path in SCREEN_GOVERNANCE_FILES:
+        return f"governance:{path}"
+    for root in SCREEN_GOVERNED_ROOTS:
+        if path.startswith(root):
+            return f"governed_root:{root}"
+    if path.startswith(SCREEN_PRODUCT_ROOTS) or _session_record(
+        path, plan, review=review
+    ):
+        return None
+    return "agent_path" if path.startswith(SCREEN_AGENT_ROOT) else "outside"
+
+
+def screen_paths(
+    paths: Sequence[str], pins: Sequence[str], plan: str, *, review: bool
+) -> list[tuple[str, str]]:
+    """``SCREEN_RULE``: each failing path with its reason, in input order.
+
+    ``paths`` are repository-relative POSIX paths (a folder ends in ``/``), ``pins`` the
+    pinned paths (the ``components`` keys of the run-parameters policy) and ``plan`` the
+    plan folder name. A path passes when it is product source or its tests
+    (``SCREEN_PRODUCT_ROOTS``) or a record of the session (``_session_record``; the
+    execution review only with ``review``, the C4 form). The checks run in this order,
+    and the first that hits is the reason: ``path_bad``, ``pinned:<pin>``, ``migration``,
+    ``governance:<file>``, ``governed_root:<root>``, then the pass rules, then
+    ``agent_path`` for another ``.agent/`` path and ``outside`` for any other path.
+
+    Raises:
+        ValueError: ``plan`` is not one plan folder name (``plan_slug_bad``).
+    """
+    fault = _plan_slug_fault(plan)
+    if fault is not None:
+        raise ValueError(fault)
+    failing: list[tuple[str, str]] = []
+    for path in paths:
+        reason = _screen_reason(path, pins, plan, review=review)
+        if reason is not None:
+            failing.append((path, reason))
+    return failing
+
+
 def check_handoffs(handoffs: Path, plan: str, meus: list[str] | None) -> str | None:
     """Return why the handoffs fail, or None when each one holds the markers."""
     if meus is None:
@@ -632,7 +949,10 @@ def run_checks(tree: Path, plan_dir: Path, stage: str | None = None) -> dict[str
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI; return the exit code."""
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.plan_review:
+        return _plan_review_main(parser, args)
     stage: str | None = args.stage
     if stage is not None and args.json:
         emit(

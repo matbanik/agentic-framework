@@ -20,6 +20,10 @@ prints its limits. ``eligible --charter`` runs the same check first and takes th
 review cap from the charter. A refused charter prints ``charter_bad:<reason>`` or
 ``charter_widens:<key>``, lists no session and exits 2.
 
+``screen_write_set`` is ``SCREEN_RULE`` at admission: the paths of a small session's
+declared write set that are not product source, its tests or the session's own
+records, each with its reason (``completion_preflight.screen_paths``).
+
 The read verbs (``eligible``, ``simulate``, ``facts``, ``report``, ``charter``) change
 nothing but the report file. ``start`` and ``land`` start a process only through the seam of
 ``result_snapshot.py`` (``run_tool``, bound here as ``_invoke``): this file imports no
@@ -63,11 +67,13 @@ from pathlib import Path
 from typing import Any, NoReturn, cast
 
 if __package__:
+    from . import completion_preflight as preflight
     from . import executor_worktree as ew
     from . import land_journal as lj
     from . import lanes, orch_charter, result_snapshot
     from . import run_parameters as rp
 else:  # run as a script, or imported with tools/ on sys.path
+    import completion_preflight as preflight
     import executor_worktree as ew
     import land_journal as lj
     import lanes
@@ -189,6 +195,9 @@ POLICY_PATH = ".agent/run-parameters.policy.json"
 PLANS_DIR = "docs/execution/plans"
 HANDOFFS_DIR = ".agent/context/handoffs"
 REVIEW_SUFFIX = "-plan-critical-review.md"
+#: The start-line key that lists the sessions admitted under the small-session
+#: exemption; ``land --stage prepare`` screens them at C4.
+SMALL_KEY = "small"
 LOCK_NAMES = ("uv.lock", "package-lock.json")
 # AC-933.2: the agent-configuration files and folders (the integrity set) and the
 # governance documents; a pilot session never owns one of them. The plan's PILOT_FIT
@@ -1799,6 +1808,26 @@ def fit_reason(session: Session, pins: Sequence[str]) -> str | None:
     return None
 
 
+def screen_write_set(
+    paths: Sequence[str], pins: Sequence[str], plan_slug: str
+) -> list[tuple[str, str]]:
+    """``SCREEN_RULE`` at admission: the declared paths that fail it.
+
+    ``paths`` are the repository-relative POSIX paths of a small session's declared
+    write set (a folder ends in ``/``), ``pins`` the pinned paths (``_pinned_paths``) and
+    ``plan_slug`` the plan folder name. Each failing path comes back with its reason
+    (``completion_preflight.screen_paths``). At admission the session's own execution
+    review is not yet a write of the worker, so only the C4 screen passes it.
+
+    Raises:
+        ValueError: ``plan_slug`` is not one plan folder name (``plan_slug_bad``).
+    """
+    failing: list[tuple[str, str]] = preflight.screen_paths(
+        paths, pins, plan_slug, review=False
+    )
+    return failing
+
+
 def _front_status(task_md: Path) -> str | None:
     """The top-level ``status`` of the task.md frontmatter, or None when it has none."""
     return _front_status_text(task_md.read_text(encoding="utf-8"))
@@ -1912,17 +1941,19 @@ def _git_lines(repo: Path, *args: str) -> str:
     return out
 
 
-def plan_committed(repo: Path, task_md: Path) -> bool:
+def plan_committed(repo: Path, task_md: Path, *, review: bool = True) -> bool:
     """True when the plan folder and its plan-critical-review file are tracked and clean.
+
+    With ``review`` false only the plan folder is checked: the start of a session
+    that asks for the small-session exemption has no review file.
 
     Raises:
         lanes.Refusal: a git call fails.
     """
     folder = task_md.parent
-    rels = [
-        folder.relative_to(repo).as_posix(),
-        f"{HANDOFFS_DIR}/{folder.name}{REVIEW_SUFFIX}",
-    ]
+    rels = [folder.relative_to(repo).as_posix()]
+    if review:
+        rels.append(_review_rel(folder.name))
     for rel in rels:
         status = _git_lines(
             repo, "status", "--porcelain", "--untracked-files=all", "--", rel
@@ -1932,6 +1963,25 @@ def plan_committed(repo: Path, task_md: Path) -> bool:
         if not _git_lines(repo, "ls-files", "--", rel).strip():
             return False
     return True
+
+
+def _review_rel(plan: str) -> str:
+    """The repository-relative path of the plan-critical-review file of ``plan``."""
+    return f"{HANDOFFS_DIR}/{plan}{REVIEW_SUFFIX}"
+
+
+def _review_absent(repo: Path, plan: str) -> bool:
+    """True when the plan-review file of ``plan`` is neither on disk nor tracked.
+
+    A tracked file that is gone from the disk is a dirty file, not an absent one.
+
+    Raises:
+        lanes.Refusal: a git call fails.
+    """
+    rel = _review_rel(plan)
+    if (repo / rel).exists():
+        return False
+    return not _git_lines(repo, "ls-files", "--", rel).strip()
 
 
 def message_form_ok(text: str, sessions: Sequence[str]) -> bool:
@@ -2073,8 +2123,18 @@ def _run_start(args: argparse.Namespace) -> int:
 
     Raises:
         _UsageRefusal: ``pilot_flags``, ``grouping`` or ``message_flags`` when a flag
-            that the start needs is missing, or a flag of another form is given.
+            that the start needs is missing, or a flag of another form is given;
+            ``usage:store_campaign`` when only one of ``--store`` and ``--campaign``
+            is given, or either is given to a reconciler or pilot C start.
     """
+    store_given = args.store is not None
+    if store_given != (args.campaign is not None) or (
+        store_given and (args.role == "reconciler" or args.pilot == PILOT_C)
+    ):
+        raise _UsageRefusal(
+            "usage:store_campaign",
+            "--store and --campaign come together, and only for a worker start",
+        )
     if args.role == "reconciler":
         return _run_reconciler_start(args)
     if args.pilot == PILOT_C:
@@ -2119,7 +2179,14 @@ def _run_start(args: argparse.Namespace) -> int:
             raise lanes.Refusal(
                 f"overlap:{ids[0]}:{ids[1]}:{shared[0]}", "owns overlap"
             )
-    plans = _check_plans(repo, args.grouping, sessions, pending)
+    plans, exempt = _check_plans(
+        repo,
+        args.grouping,
+        sessions,
+        pending,
+        store=args.store,
+        campaign=args.campaign,
+    )
     try:
         _raw, text = rp._human_record(
             rp._open_repo(repo), args.session, args.message_uuid
@@ -2136,17 +2203,58 @@ def _run_start(args: argparse.Namespace) -> int:
     if args.dry_run:
         print("start_dry_ok " + ",".join(ids))
         return EXIT_OK
-    return _start_clones(args, repo, ids, slugs, prior, plans, rev, text)
+    small = _small_list(prior, ids, done, exempt)
+    return _start_clones(
+        args,
+        repo,
+        ids,
+        slugs,
+        prior,
+        plans,
+        rev,
+        text,
+        extra={SMALL_KEY: small} if small else None,
+    )
+
+
+def _small_list(
+    prior: Mapping[str, Any] | None,
+    ids: Sequence[str],
+    done: Sequence[str],
+    exempt: Sequence[str],
+) -> list[str]:
+    """The ``small`` list of a start line, in the order of ``ids``.
+
+    It holds the started sessions that the prior line of a resumed key lists, and the
+    pending sessions that this start admitted under the small-session exemption.
+    """
+    before = prior.get(SMALL_KEY, []) if prior is not None else []
+    kept = {sid for sid in before if isinstance(sid, str) and sid in done}
+    return [sid for sid in ids if sid in kept or sid in exempt]
 
 
 def _check_plans(
-    repo: Path, grouping: str, sessions: Mapping[str, Session], pending: Sequence[str]
-) -> dict[str, Path]:
+    repo: Path,
+    grouping: str,
+    sessions: Mapping[str, Session],
+    pending: Sequence[str],
+    *,
+    store: str | None = None,
+    campaign: str | None = None,
+) -> tuple[dict[str, Path], list[str]]:
     """The fit, plan, main-tree and committed checks of the sessions to start.
+
+    A session with a tracked and clean plan-review file passes as before. With no
+    such file on disk or in the index, and a ``store``,
+    only the plan folder must be tracked and clean; then the session must pass the
+    small-session exemption (``completion_preflight.py --plan-review``) and the
+    admission screen of its declared write set. The second item is the sessions
+    admitted under the exemption, in the order of ``pending``.
 
     Raises:
         lanes.Refusal: ``fit:<sid>:<reason>``, ``no_plan:<sid>``,
-            ``main_tree_plan:<sid>`` or ``plan_not_committed:<sid>``.
+            ``main_tree_plan:<sid>``, ``plan_not_committed:<sid>``,
+            ``plan_review:<sid>:<token>`` or ``screen:<sid>:<path>:<reason>``.
     """
     pins = _pinned_paths(repo)
     for sid in pending:
@@ -2162,10 +2270,67 @@ def _check_plans(
             raise lanes.Refusal(f"no_plan:{sid}", f"{plans[sid]}: {exc}") from None
         if main_tree:
             raise lanes.Refusal(f"main_tree_plan:{sid}", f"{plans[sid]} runs in main")
+    exempt: list[str] = []
     for sid in pending:
-        if not plan_committed(repo, plans[sid]):
-            raise lanes.Refusal(f"plan_not_committed:{sid}", str(plans[sid].parent))
-    return plans
+        folder = plans[sid].parent
+        small = store is not None and _review_absent(repo, folder.name)
+        if not plan_committed(repo, plans[sid], review=not small):
+            raise lanes.Refusal(f"plan_not_committed:{sid}", str(folder))
+        if small and store is not None and campaign is not None:
+            _admit_small(repo, sid, folder, sessions[sid], pins, store, campaign)
+            exempt.append(sid)
+    return plans, exempt
+
+
+def _admit_small(
+    repo: Path,
+    sid: str,
+    folder: Path,
+    session: Session,
+    pins: Sequence[str],
+    store: str,
+    campaign: str,
+) -> None:
+    """The exemption check and the admission screen of one small session.
+
+    Raises:
+        lanes.Refusal: ``plan_review:<sid>:<token>`` when the exemption check does not
+            pass, ``screen:<sid>:<path>:<reason>`` for the first path of the declared
+            write set that fails ``SCREEN_RULE``.
+    """
+    code, out = _invoke(
+        [
+            sys.executable,
+            str(_tools_dir() / "completion_preflight.py"),
+            "--plan-review",
+            "--tree",
+            str(repo),
+            "--plan",
+            folder.relative_to(repo).as_posix(),
+            "--store",
+            store,
+            "--campaign",
+            campaign,
+            "--session",
+            sid,
+            "--repo",
+            str(repo),
+        ],
+        cwd=repo,
+        wait=True,
+    )
+    answer = _json_result(out)
+    if code != 0 or answer.get("ok") is not True:
+        token = answer.get("token")
+        word = token if isinstance(token, str) and token.strip() else f"exit{code}"
+        raise lanes.Refusal(f"plan_review:{sid}:{word.split()[0]}", out.strip()[-400:])
+    try:
+        failing = screen_write_set(session.owns, pins, folder.name)
+    except ValueError as exc:
+        raise lanes.Refusal(f"screen:{sid}:-:plan_slug_bad", str(exc)) from None
+    if failing:
+        path, reason = failing[0]
+        raise lanes.Refusal(f"screen:{sid}:{path}:{reason}", "the write set fails")
 
 
 def _start_slugs(ids: Sequence[str], key: str) -> list[str]:
@@ -2614,7 +2779,7 @@ def _run_pilot_c_start(args: argparse.Namespace) -> int:
                     raise lanes.Refusal(
                         f"overlap:{first}:{second}:{path}", "owns overlap not listed"
                     )
-    plans = _check_plans(repo, args.grouping, sessions, pending)
+    plans, _exempt = _check_plans(repo, args.grouping, sessions, pending)
     text: str | None = None
     if not fixture:
         try:
@@ -2900,6 +3065,60 @@ def _started_clone(actions: Sequence[Mapping[str, Any]], sid: str) -> tuple[str,
     )
 
 
+def _small_started(actions: Sequence[Mapping[str, Any]], sid: str) -> bool:
+    """True when the latest start line of ``sid`` lists it in ``small``."""
+    for item in reversed(actions):
+        if item.get("action") != "start" or sid not in item.get("sessions", []):
+            continue
+        small = item.get(SMALL_KEY, [])
+        return isinstance(small, list) and sid in small
+    return False
+
+
+def _screen_small(args: argparse.Namespace, repo: Path, run: str) -> None:
+    """The C4 screen of a small session's result before its gate candidate.
+
+    A session that its start line does not list in ``small`` gets no screen. The base
+    and the commit come from the result ledger of ``run``.
+
+    Raises:
+        lanes.Refusal: ``screen:<path>:<reason>`` from the validator, or
+            ``screen:ledger`` when the ledger has no base or commit.
+    """
+    if not _small_started(read_actions(repo), args.session):
+        return
+    ledger = _read_object(
+        _common_dir(repo) / result_snapshot.LEDGER_FOLDER / f"{run}.json"
+    )
+    base = ledger.get("base") if ledger is not None else None
+    commit = ledger.get("commit") if ledger is not None else None
+    if not isinstance(base, str) or not isinstance(commit, str):
+        raise lanes.Refusal(
+            "screen:ledger", f"the ledger of {run} has no base or commit"
+        )
+    _step(
+        [
+            sys.executable,
+            str(_tools_dir() / "validate_closeout_artifacts.py"),
+            "--screen-c4",
+            "--repo",
+            str(repo),
+            "--plan-slug",
+            plan_of(repo, args.grouping[0], args.session, committed=True).parent.name,
+            "--grouping",
+            args.grouping[0],
+            "--session",
+            args.session,
+            "--base",
+            base,
+            "--commit",
+            commit,
+        ],
+        "screen",
+        repo,
+    )
+
+
 def _scope_items(out: str) -> tuple[int, list[str]]:
     """The count of scope items in ``scope`` output, and its ``void`` lines."""
     lines = [line.strip() for line in out.splitlines() if line.strip()]
@@ -3060,11 +3279,14 @@ def _prepare_candidate(
     that wrote ``boundary-gate.json`` (no such key: a land prepared before AG6).
 
     Raises:
-        lanes.Refusal: ``candidate:<reason>``, ``candidate:none`` or ``scope:<reason>``.
+        lanes.Refusal: ``screen:<path>:<reason>`` (a small session's change fails the
+            C4 screen), ``candidate:<reason>``, ``candidate:none`` or
+            ``scope:<reason>``.
     """
     tools = _tools_dir()
     python = sys.executable
     common = _common_dir(repo)
+    _screen_small(args, repo, run)
     found = re.search(r"batch=(\S+)", replay_out)
     batch = (
         found.group(1)
@@ -5047,6 +5269,12 @@ def _add_pilot_verbs(sub: Any) -> None:
     start.add_argument("--rev", required=True, type=_rev_arg)
     start.add_argument("--repo", default=".", help="the top of the main worktree")
     start.add_argument("--dry-run", action="store_true", help="check, change nothing")
+    start.add_argument(
+        "--store", metavar="DB", help="the run store of the small-session exemption"
+    )
+    start.add_argument(
+        "--campaign", help="the campaign of the small-session exemption (with --store)"
+    )
     land = sub.add_parser("land", help="prepare or commit the result of one session")
     land.add_argument("--session", required=True, help="the grouping session id")
     land.add_argument("--stage", required=True, choices=STAGES)

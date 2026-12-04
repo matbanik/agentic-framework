@@ -60,9 +60,9 @@ The orchestrating agent will:
 3. Scope the next project from pending build-plan MEUs
 4. Resolve under-specified requirements via local canonical docs + targeted web research before finalizing the FIC
 5. Generate `implementation-plan.md` and `task.md` in the project folder
-6. Auto-dispatch `/plan-critical-review` via the independent-reviewer chain (`independent_reviewer` → `fallback_reviewer` (`tools/Invoke-ClaudeDispatch.ps1 -ModelClass fallback_reviewer`, only on a rate-limit receipt, flagged same-vendor) → **human**; `.agent/docs/model-routing.md`)
+6. For a small session (`create-plan.md` Step 5, Small session), skip items 6 and 7 and go to item 8 with the `exemption_ok` line. For every other session, auto-dispatch `/plan-critical-review` via the independent-reviewer chain (`independent_reviewer` → `fallback_reviewer` (`tools/Invoke-ClaudeDispatch.ps1 -ModelClass fallback_reviewer`, only on a rate-limit receipt, flagged same-vendor) → **human**; `.agent/docs/model-routing.md`)
 7. Loop corrections until APPROVED (or HARD STOP at the plan loop's round cap — `review_limits.plan_rounds`, else `.agent/review-limits.json`; default 3 — presented as a Decision Brief — recommendation first — per `create-plan.md` §5 round-cap block and `.agent/docs/human-decision-protocol.md` §5)
-8. On `approved`: continue to Step 4 per your harness's `plan_to_exec_gate` flag (`.agent/docs/harness-profiles.md`) — `reviewer-auto` continues immediately; `plan_to_exec_gate: human` (the primary-driver default) ends the turn and waits for the user's explicit next chat message before Step 4 (`create-plan.md` §5c, `GUARDRAILS.md` SIGN 1); a verified `run_parameters` `exec_start` grant in `task.md` gives that message in advance: `create-plan.md` §5d runs `PC`, then Step 4 starts in the same turn
+8. On `approved`: continue to Step 4 per your harness's `plan_to_exec_gate` flag (`.agent/docs/harness-profiles.md`) — `reviewer-auto` continues immediately, except a small session, which takes the `human` branch; `plan_to_exec_gate: human` (the primary-driver default) ends the turn and waits for the user's explicit next chat message before Step 4 (`create-plan.md` §5c, `GUARDRAILS.md` SIGN 1); a verified `run_parameters` `exec_start` grant in `task.md` gives that message in advance: `create-plan.md` §5d runs `PC`, then Step 4 starts in the same turn
 
 > **Note:** The `/create-plan` workflow now auto-dispatches plan critical review.
 > The human no longer needs to manually invoke `/plan-critical-review`.
@@ -515,7 +515,7 @@ not lost, and no one resumes it without a human.
 - `done`: DONE with its evidence (rows, the approved review, the closeout, the seal). The monitor
   marks the run's successors free to start.
 - `done_unverified`: DONE with evidence missing. No successor starts; the human decides.
-- `parked`: `PARKED:approved` with the approved plan review on disk. The exec run waits for the
+- `parked`: `PARKED:approved` with the approved plan review on disk, or for a small session its `exemption_ok` receipt. The exec run waits for the
   human's "proceed"; under `parked_by: exec_after_plan` that word is the E17 `start_exec` event,
   the one exit from the park.
 - `decision`: `STOPPED:decision`. The notice holds the decision text.

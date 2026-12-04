@@ -43,13 +43,14 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import textwrap
 import tempfile
 import base64
 import binascii
 import unicodedata
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +71,8 @@ if __package__ == "tools":
         pending_set_for,
         reflection_version,
     )
+    from tools.completion_preflight import check_plan_review as check_plan_review
+    from tools.completion_preflight import screen_paths
     from tools.durable_evidence import blocked_evidence_problems, evidence_problems
 else:
     from completion_preflight import (
@@ -85,6 +88,8 @@ else:
         pending_set_for,
         reflection_version,
     )
+    from completion_preflight import check_plan_review as check_plan_review
+    from completion_preflight import screen_paths
     from durable_evidence import blocked_evidence_problems, evidence_problems
 
 SCHEMA_VERSION = "closeout-review-state.v1"
@@ -2441,6 +2446,159 @@ def _module(name: str) -> Any:
 def _rp() -> Any:
     """``run_parameters``, imported only when a stage needs it: it requires PyYAML."""
     return _module("run_parameters")
+
+
+def screen_worker_changes(
+    paths: Sequence[str], pins: Sequence[str], plan_slug: str
+) -> list[tuple[str, str]]:
+    """``SCREEN_RULE`` at C4: the worker's changes that fail the screen.
+
+    ``paths`` are the repository-relative POSIX paths of the worker's own changes (the
+    clone diff against its base, without the status records that the closeout tools
+    write), ``pins`` the pinned paths and ``plan_slug`` the plan folder name. Each
+    failing path comes back with its reason (``completion_preflight.screen_paths``); the
+    C4 form also passes the session's own ``-implementation-critical-review.md``.
+
+    Raises:
+        ValueError: ``plan_slug`` is not one plan folder name (``plan_slug_bad``).
+    """
+    return screen_paths(paths, pins, plan_slug, review=True)
+
+
+#: The run-parameters policy whose ``components`` keys are the pinned paths (C4 screen).
+SCREEN_POLICY = Path(".agent") / "run-parameters.policy.json"
+#: The grouping folder: a changed grouping file is a status record only while the
+#: session's ``owns`` stay the same (``STATUS_RECORDS``).
+SCREEN_GROUPING_ROOT = ".agent/context/grouping/"
+#: The ``--screen-c4`` flags that the mode needs.
+SCREEN_C4_FLAGS = ("repo", "plan_slug", "grouping", "session", "base", "commit")
+
+
+def _status_records() -> list[str]:
+    """``STATUS_RECORDS``: the ``commit_batch.POST_GATE_PATHS`` entries without ``{plan}``.
+
+    The import is lazy, because ``commit_batch`` is a large module that only the
+    ``--screen-c4`` mode needs.
+    """
+    commit_batch = _module("commit_batch")
+
+    return [
+        entry
+        for entry in commit_batch.POST_GATE_PATHS
+        if commit_batch.PLAN_TOKEN not in entry
+    ]
+
+
+def _record_match(path: str, entry: str) -> bool:
+    """True when ``path`` is under the folder ``entry`` (a ``/`` end) or matches it.
+
+    In ``entry``, ``*`` stands for one or more characters other than ``/``.
+    """
+    if entry.endswith("/"):
+        return path.startswith(entry)
+    pattern = "[^/]+".join(re.escape(part) for part in entry.split("*"))
+    return re.fullmatch(pattern, path) is not None
+
+
+def _git_out(repo: Path, *args: str) -> bytes | None:
+    """The stdout bytes of ``git -C repo <args>``, or None when git fails."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _session_owns_at(
+    repo: Path, ref: str, path: str, session: str
+) -> tuple[str, ...] | str:
+    """The ``owns`` of ``session`` in the grouping file ``path`` at ``ref``.
+
+    A file that is absent at ``ref``, has no ownership block or does not list the
+    session gives a reason text in place of the list, so two states compare equal only
+    when both give the same list or the same reason.
+    """
+    lanes = _module("lanes")
+
+    raw = _git_out(repo, "show", f"{ref}:{path}")
+    if raw is None:
+        return "absent"
+    try:
+        text = raw.decode("utf-8")
+        block = lanes._ownership_block(
+            text, Path(path), lanes.SESSION_OWNERSHIP_HEADING
+        )
+        specs = lanes.parse_session_spec(block)
+    except UnicodeDecodeError:
+        return "not_utf8"
+    except lanes.Refusal as exc:
+        return f"refused:{exc.reason}"
+    for spec in specs:
+        if spec.session == session:
+            return tuple(spec.owns)
+    return "no_session"
+
+
+def _screen_pins(repo: Path) -> list[str] | None:
+    """The ``components`` keys of the run-parameters policy, or None when unreadable."""
+    try:
+        data = json.loads((repo / SCREEN_POLICY).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    components = data.get("components") if isinstance(data, dict) else None
+    return [str(key) for key in components] if isinstance(components, dict) else None
+
+
+def screen_c4_lines(
+    repo: Path, plan_slug: str, grouping: str, session: str, base: str, commit: str
+) -> list[str]:
+    """``--screen-c4``: the screen of a worker's own changes.
+
+    The changes are ``git diff --name-only --no-renames -z <base> <commit>`` in
+    ``repo`` without ``STATUS_RECORDS``. A grouping file is a status record only when
+    the ``owns`` of ``session`` are the same at ``base`` and ``commit``; else it fails
+    with ``owns_changed``. The other paths go through ``screen_worker_changes`` with the
+    pins of the run-parameters policy. The result is ``screen_ok paths=<n>``, or one
+    ``screen_bad:<path>:<reason>`` line for each failing path; a fault of the run is
+    ``screen_bad:-:<reason>`` (``plan_slug_bad``, ``policy_bad`` or ``git_failed``).
+    ``grouping`` names the grouping file of the session; any grouping file is checked.
+    """
+    del grouping  # the owns check reads each changed grouping file
+    raw = _git_out(repo, "diff", "--name-only", "--no-renames", "-z", base, commit)
+    if raw is None:
+        return ["screen_bad:-:git_failed"]
+    try:
+        changed = [item for item in raw.decode("utf-8").split("\0") if item]
+    except UnicodeDecodeError:
+        return ["screen_bad:-:git_failed"]
+    pins = _screen_pins(repo)
+    if pins is None:
+        return ["screen_bad:-:policy_bad"]
+    records = _status_records()
+    bad: list[str] = []
+    paths: list[str] = []
+    for path in changed:
+        if path.startswith(SCREEN_GROUPING_ROOT):
+            if _session_owns_at(repo, base, path, session) != _session_owns_at(
+                repo, commit, path, session
+            ):
+                bad.append(f"screen_bad:{path}:owns_changed")
+            continue
+        if any(_record_match(path, entry) for entry in records):
+            continue
+        paths.append(path)
+    try:
+        failing = screen_worker_changes(paths, pins, plan_slug)
+    except ValueError:
+        return ["screen_bad:-:plan_slug_bad"]
+    bad += [f"screen_bad:{path}:{reason}" for path, reason in failing]
+    return bad or [f"screen_ok paths={len(paths)}"]
 
 
 def _require(condition: bool, message: str) -> None:
@@ -5736,6 +5894,11 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         stage.add_argument(flag)
     stage.add_argument("--meu", action="append", help="An MEU of the plan; repeat it once per MEU.")
+    # The C4 screen of a small session's result.
+    p.add_argument("--screen-c4", dest="screen_c4", action="store_true")
+    p.add_argument("--session")
+    p.add_argument("--base")
+    p.add_argument("--commit")
     return p
 
 
@@ -5746,6 +5909,25 @@ def main(argv: list[str] | None = None, parser: argparse.ArgumentParser | None =
     # argparse exits 2 on a bad flag, which already matches USAGE. Intercepting it
     # would only risk turning a malformed invocation into a different code.
     args = parser.parse_args(argv)
+
+    if args.screen_c4:
+        absent = [
+            "--" + name.replace("_", "-")
+            for name in SCREEN_C4_FLAGS
+            if getattr(args, name) in (None, "")
+        ]
+        if absent:
+            parser.error("--screen-c4 needs " + ", ".join(absent))
+        lines = screen_c4_lines(
+            Path(args.repo),
+            args.plan_slug,
+            args.grouping,
+            args.session,
+            args.base,
+            args.commit,
+        )
+        print("\n".join(lines))
+        return 0 if lines[0].startswith("screen_ok ") else 1
 
     if args.selftest:
         return selftest()
