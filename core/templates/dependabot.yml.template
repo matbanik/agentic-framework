@@ -1,0 +1,26 @@
+# Dependabot configuration for {{PROJECT_NAME}}.
+# Copy to .github/dependabot.yml. Read core/.agent/docs/bot-pr-adoption.md first:
+# no bot PR merges on the hosting site; the project adopts a bump locally, lands it
+# through its commit tool, and a human pushes.
+#
+# - cooldown: a new release waits 7 days before the bot proposes it.
+# - open-pull-requests-limit: at most 5 open bot PRs per ecosystem and folder.
+# - Workflows pin each action to a full commit SHA with its tag as a comment; the bot
+#   keeps that form when it bumps an action.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+  # One entry per package folder. Remove this entry when the project has no npm package.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
