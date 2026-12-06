@@ -244,10 +244,11 @@ def template_problems(text: str) -> list[str]:
     for heading in ("Windows", "Linux", "macOS"):
         if not re.search(rf"^## {heading}\s*$", text, re.M):
             problems.append(f"no heading {heading}")
+    # AC-1026.12: the Linux and macOS sections hold the member service steps.
     for heading in ("Linux", "macOS"):
         match = re.search(rf"^## {heading}\s*$(.*?)(?=^## |\Z)", text, re.M | re.S)
-        if match and match.group(1).strip():
-            problems.append(f"{heading} has steps")
+        if match and not match.group(1).strip():
+            problems.append(f"{heading} has no steps")
     if re.search(r"\bP:[\\/]", text):
         problems.append("a P: path")
     if re.search(r"\b192\.168\.|\b\d{1,3}(?:\.\d{1,3}){3}\b", text):
@@ -267,10 +268,13 @@ def test_ac19_the_checker_sees_a_removed_stop_line(stop):
     assert template_problems(text.replace(f"STOP FOR HUMAN: {stop}", "continue")) != []
 
 
+# regression-guard: the checker sees an emptied macOS section. The sections are empty at the
+# framework base, so this test passes there.
 def test_ac19_the_checker_sees_the_other_breaks():
     text = TEMPLATE.read_text(encoding="utf-8")
     assert template_problems("`fleet.py approve`\n" + text)
-    assert template_problems(text.replace("## macOS", "## macOS\n\n1. Install it.\n"))
+    emptied = re.sub(r"(?ms)^## macOS\s*$.*?(?=^## |\Z)", "## macOS\n\n", text)
+    assert "macOS has no steps" in template_problems(emptied)
     assert template_problems(text + "\nSee P:/somewhere.\n")
     assert template_problems(text.replace("must never read", "may read"))
 

@@ -827,7 +827,8 @@ def test_ac28_a_commit_made_in_the_slot_stays_there_and_is_dropped(rig, tmp_path
     assert git(slot, "log", "-1", "--format=%s") == "made in the slot"
     rows = [json.loads(row[-1]) for row in hub.store().dump_messages() if row[2] == run["task"]]
     body = [env for env in rows if env["kind"] == "status"][-1]["body"]
-    assert set(body) == RESULT_KEYS
+    # AC-1026.10: a run that reaches its steps adds its proof to the final status.
+    assert set(body) == RESULT_KEYS | {"proof"}
     assert (git(repo, "rev-parse", "HEAD"), git(repo, "for-each-ref")) == (head, refs)
     assert not (repo / "made.txt").exists()
     later = run_task(hub, "alpha", repo, "test")

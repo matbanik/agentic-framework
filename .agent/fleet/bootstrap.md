@@ -105,7 +105,119 @@ those events `github.event_name` is not `pull_request`, so the guard selects the
 
 ## Linux
 
+In this part and the macOS part, `<login>` is the user the member runs as, `<home>` is the full path of its
+fleet folder (for example the user's `.agent/fleet`, written out in full), and `<python>` is the full path of
+Python 3.11 or later. Step 1 of the Windows part is for Windows only: install Python, git and curl with the
+system's package manager if any is missing.
+
+1. Do steps 2, 4 and 5 of the Windows part as `<login>`, in a POSIX shell. First set `URL` and `PIN` to the
+   url and pin values of the pairing line, and `NAME` to the machine's name. Check each hash that
+   `sha256sum` prints against the pairing line.
+
+   ```sh
+   mkdir -p <home>
+   curl -k -sS -o <home>/fleet.py "$URL/bootstrap/fleet.py"
+   curl -k -sS -o <home>/bootstrap.md "$URL/bootstrap/bootstrap.md"
+   sha256sum <home>/fleet.py <home>/bootstrap.md
+   FLEET_HOME=<home> <python> <home>/fleet.py pair --hub "$URL" --pin "$PIN" --name "$NAME"
+   ```
+
+2. Write the service file as root. systemd reads no shell profile, so each path is a full path. If a tool
+   the member needs is in a folder off the default path, such as the user's `.local/bin`, add an
+   `Environment=PATH=` line that lists that folder first.
+
+   ```sh
+   sudo tee /etc/systemd/system/fleet-member.service > /dev/null <<'UNIT'
+   [Unit]
+   Description=Fleet member
+   After=network-online.target
+   Wants=network-online.target
+
+   [Service]
+   User=<login>
+   Environment=FLEET_HOME=<home>
+   ExecStart=<python> <home>/fleet.py member
+   Restart=on-failure
+   RestartSec=10
+
+   [Install]
+   WantedBy=multi-user.target
+   UNIT
+   ```
+
+3. Load the file, and start the member now and at each boot. The member logs to the journal
+   (`journalctl -u fleet-member`).
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now fleet-member
+   ```
+
+   To stop it, run `sudo systemctl stop fleet-member`. To start it again, run
+   `sudo systemctl start fleet-member`.
+
+4. Do steps 6 and 7 of the Windows part, with `FLEET_HOME=<home> <python> <home>/fleet.py check`. The
+   service is the member of step 8.
+
 ## macOS
+
+`<login>`, `<home>` and `<python>` mean what they mean in the Linux part. Install Python 3.11 or later and
+git if either is missing.
+
+1. Do steps 2, 4 and 5 of the Windows part as `<login>`, with the commands of step 1 of the Linux part.
+   Use `shasum -a 256` in place of `sha256sum`.
+
+2. Write the job file as root. It must be owned by root:wheel, with mode 644. `KeepAlive` starts the member
+   again after a failure. The `PATH` line holds the Homebrew folders; add any other folder a tool is in.
+
+   ```sh
+   sudo tee /Library/LaunchDaemons/fleet.member.plist > /dev/null <<'PLIST'
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key>
+     <string>fleet.member</string>
+     <key>UserName</key>
+     <string><login></string>
+     <key>ProgramArguments</key>
+     <array>
+       <string><python></string>
+       <string><home>/fleet.py</string>
+       <string>member</string>
+     </array>
+     <key>EnvironmentVariables</key>
+     <dict>
+       <key>FLEET_HOME</key>
+       <string><home></string>
+       <key>PATH</key>
+       <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+     </dict>
+     <key>KeepAlive</key>
+     <dict>
+       <key>SuccessfulExit</key>
+       <false/>
+     </dict>
+     <key>RunAtLoad</key>
+     <true/>
+   </dict>
+   </plist>
+   PLIST
+   sudo chown root:wheel /Library/LaunchDaemons/fleet.member.plist
+   sudo chmod 644 /Library/LaunchDaemons/fleet.member.plist
+   ```
+
+3. Load the job. It starts the member now and at each boot.
+
+   ```sh
+   sudo launchctl bootstrap system /Library/LaunchDaemons/fleet.member.plist
+   ```
+
+   To restart it, run `sudo launchctl kickstart -k system/fleet.member`. To stop it, run
+   `sudo launchctl bootout system/fleet.member`, and load it again to start it.
+
+4. Do steps 6 and 7 of the Windows part, with `FLEET_HOME=<home> <python> <home>/fleet.py check`. The
+   job is the member of step 8.
 
 ## Project part
 
@@ -118,7 +230,9 @@ The project's manifest is `<project>/.agent/fleet.json`, published to the hub fr
 
 ## Update
 
-1. Stop the member.
+1. Stop the member. On Linux, run `sudo systemctl stop fleet-member`. On macOS, skip this step: step 3
+   restarts the job.
 2. Take the new pairing line from the hub, which prints it each time it starts. Fetch `fleet.py` again as
-   in step 2 and check its hash. If it differs, delete the file and stop.
-3. Start the member again.
+   in step 2 of the Windows part (step 1 of the Linux and macOS parts) and check its hash. If it differs, delete the file and stop.
+3. Start the member again. On Linux, run `sudo systemctl start fleet-member`. On macOS, run
+   `sudo launchctl kickstart -k system/fleet.member`.

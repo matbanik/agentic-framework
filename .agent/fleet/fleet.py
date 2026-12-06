@@ -15,7 +15,9 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
+import platform
 import re
 import secrets
 import shutil
@@ -68,6 +70,18 @@ SECRET_PATH_PATTERNS = (
 )
 SECRET_PATH_ALLOW = ("*.example", "*.sample", "*.template")
 CAPABILITY_TOOLS = ("python", "git", "uv", "node", "npm", "go", "claude", "codex", "agent", "agy", "pwsh")
+# The facts a member reports about itself, in its hello and in each refresh. No fact is a path or a secret.
+FACT_KEYS = (
+    "os", "os_release", "arch", "cores", "memory_gb", "load", "executables", "disposable", "restorable",
+    "fleet_version",
+)
+FACT_TOOLS = CAPABILITY_TOOLS + ("bash", "sh", "docker", "xvfb-run", "sudo")
+FACT_TEXT_MAX = 128
+FACT_CORES_MAX = 1024
+FACT_MEMORY_GB_MAX = 65536
+FACTS_REFRESH_S = 60
+MEMBER_REQUIRED = ("hub", "pin", "name", "key")
+MEMBER_FLAGS = ("disposable", "restorable")
 FORBIDDEN_COMMANDS = frozenset({
     "git", "gh", "claude", "codex", "agent", "agy", "cmd", "powershell", "pwsh", "sh", "bash",
 })
@@ -95,6 +109,15 @@ MAX_RUN_TIMEOUT_S = 86400
 KILL_GRACE_S = 5
 KILL_POLL_S = 0.1
 RUN_BODY_FIELDS = ("project", "command", "timeout_s")
+RUN_BODY_OPTIONAL = ("shard", "slot", "fresh_slot")
+SHARD_MAX = 64
+SHARD_ENV = ("FLEET_SHARD_INDEX", "FLEET_SHARD_TOTAL", "FLEET_SHARD")
+SHARD_RE = re.compile(r"^([0-9]{1,4})/([0-9]{1,4})$")
+MANIFEST_OPTIONAL = ("results",)
+RESULT_PATH_MAX = 200
+RESULT_MAX_BYTES = 1024 * 1024
+DRIVE_RE = re.compile(r"^[A-Za-z]:")
+PROOF_SCHEMA = "fleet-proof/1"
 RUN_REFS_FIELDS = ("commit", "tree", "bundle")
 RUN_REF_PATTERNS = (("commit", HEX40_RE), ("tree", HEX40_RE), ("bundle", HEX64_RE))
 AGENT_BODY_FIELDS = {
@@ -169,7 +192,9 @@ CREATE TABLE IF NOT EXISTS members (
     key_sha256 TEXT NOT NULL,
     session TEXT,
     last_seen REAL,
-    capabilities TEXT
+    capabilities TEXT,
+    facts TEXT,
+    facts_at REAL
 );
 CREATE TABLE IF NOT EXISTS task_blobs (
     sha256 TEXT NOT NULL,
@@ -243,7 +268,7 @@ def validate_manifest(obj) -> str | None:
     if not isinstance(obj, dict):
         return "bad_manifest:not_object"
     for name in obj:
-        if name not in MANIFEST_FIELDS:
+        if name not in MANIFEST_FIELDS + MANIFEST_OPTIONAL:
             return f"bad_manifest:unknown_key:{name}"
     for name in MANIFEST_FIELDS:
         if name not in obj:
@@ -269,7 +294,25 @@ def validate_manifest(obj) -> str | None:
             tool = command_tool(argv[0])
             if tool in FORBIDDEN_COMMANDS:
                 return f"bad_manifest:forbidden_command:{tool}"
+    if "results" in obj and not results_ok(obj["results"], commands):
+        return "bad_field:results"
     return None
+
+
+def result_path_ok(path) -> bool:
+    """A result path is relative to the slot, with forward slashes, no drive and no step out of the slot."""
+    if not (isinstance(path, str) and 1 <= len(path) <= RESULT_PATH_MAX):
+        return False
+    if path.startswith("/") or "\\" in path or DRIVE_RE.match(path):
+        return False
+    return all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def results_ok(results, commands: dict) -> bool:
+    """``results`` maps a command of the manifest to the path of the JSON file that command writes."""
+    return isinstance(results, dict) and all(
+        name in commands and result_path_ok(path) for name, path in results.items()
+    )
 
 
 class Store:
@@ -282,8 +325,24 @@ class Store:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
+            self._add_columns(conn)
         finally:
             conn.close()
+
+    @staticmethod
+    def _add_columns(conn: sqlite3.Connection) -> None:
+        """Give a members table made before the facts columns those columns, once. The lock keeps two
+        processes that open the same file from adding a column twice."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            have = {row[1] for row in conn.execute("PRAGMA table_info(members)")}
+            for name, kind in (("facts", "TEXT"), ("facts_at", "REAL")):
+                if name not in have:
+                    conn.execute(f"ALTER TABLE members ADD COLUMN {name} {kind}")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
@@ -468,11 +527,11 @@ class Request:
             pass
 
 
-def require_fields(obj, schema_fields: tuple[str, ...]) -> None:
+def require_fields(obj, schema_fields: tuple[str, ...], optional: tuple[str, ...] = ()) -> None:
     if not isinstance(obj, dict):
         raise Refuse("bad_json")
     for name in obj:
-        if name not in schema_fields:
+        if name not in schema_fields + optional:
             raise Refuse(f"unknown_field:{name}")
     for name in schema_fields:
         if name not in obj:
@@ -489,7 +548,8 @@ def validate_pair(obj) -> None:
 
 
 def validate_hello(obj) -> None:
-    require_fields(obj, ("capabilities",))
+    """A hello holds the member's tool versions and, from a member that has them, its facts."""
+    require_fields(obj, ("capabilities",), optional=("facts",))
     caps = obj["capabilities"]
     if not isinstance(caps, dict):
         raise Refuse("bad_field:capabilities")
@@ -498,11 +558,47 @@ def validate_hello(obj) -> None:
             raise Refuse("bad_field:capabilities")
     if has_secret(caps):
         raise Refuse("secret_in_message")
+    if "facts" in obj:
+        validate_facts(obj["facts"])
+
+
+def is_fact_text(value) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= FACT_TEXT_MAX
+
+
+def is_finite_number(value, low: float, high: float = math.inf) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+
+
+FACT_CHECKS = {
+    "os": is_fact_text,
+    "os_release": is_fact_text,
+    "arch": is_fact_text,
+    "cores": lambda v: type(v) is int and 1 <= v <= FACT_CORES_MAX,
+    "memory_gb": lambda v: v is None or is_finite_number(v, 0, FACT_MEMORY_GB_MAX),
+    "load": lambda v: v is None or is_finite_number(v, 0),
+    "executables": lambda v: isinstance(v, list) and all(isinstance(t, str) and t in FACT_TOOLS for t in v)
+    and v == sorted(set(v)),
+    "disposable": lambda v: type(v) is bool,
+    "restorable": lambda v: type(v) is bool,
+    "fleet_version": lambda v: isinstance(v, str) and bool(HEX64_RE.fullmatch(v)),
+}
+
+
+def validate_facts(obj) -> None:
+    """Refuse a member's facts that are not exactly FACT_KEYS with their types. Returns None when they pass."""
+    if not isinstance(obj, dict):
+        raise Refuse("bad_field:facts")
+    require_fields(obj, FACT_KEYS)
+    if not all(FACT_CHECKS[name](obj[name]) for name in FACT_KEYS):
+        raise Refuse("bad_field:facts")
+    if has_secret(obj):
+        raise Refuse("secret_in_message")
 
 
 def validate_run_task(env: dict, blobs: Path) -> None:
     body, refs = env["body"], env["refs"]
-    require_fields(body, RUN_BODY_FIELDS)
+    require_fields(body, RUN_BODY_FIELDS, optional=RUN_BODY_OPTIONAL)
     require_fields(refs, RUN_REFS_FIELDS)
     for name in ("project", "command"):
         if not (isinstance(body[name], str) and NAME_RE.fullmatch(body[name])):
@@ -512,8 +608,27 @@ def validate_run_task(env: dict, blobs: Path) -> None:
     for name, pattern in RUN_REF_PATTERNS:
         if not (isinstance(refs[name], str) and pattern.fullmatch(refs[name])):
             raise Refuse(f"bad_field:{name}")
+    check_run_options(body)
     if not (blobs / refs["bundle"]).exists():
         raise Refuse("missing_blob")
+
+
+def check_run_options(body: dict) -> None:
+    """The one check of a run's optional fields, for the CLI, the hub and the member. Returns None when they pass.
+
+    ``shard`` is ``{"k", "n"}`` with 1 <= k <= n <= SHARD_MAX, ``slot`` a name and ``fresh_slot`` only true."""
+    if "shard" in body:
+        shard = body["shard"]
+        if not (
+            isinstance(shard, dict) and set(shard) == {"k", "n"}
+            and type(shard["k"]) is int and type(shard["n"]) is int
+            and 1 <= shard["k"] <= shard["n"] <= SHARD_MAX
+        ):
+            raise Refuse("bad_field:shard")
+    if "slot" in body and not (isinstance(body["slot"], str) and NAME_RE.fullmatch(body["slot"])):
+        raise Refuse("bad_field:slot")
+    if "fresh_slot" in body and body["fresh_slot"] is not True:
+        raise Refuse("bad_field:fresh_slot")
 
 
 def agent_tool_refused(entry: str) -> bool:
@@ -611,7 +726,8 @@ def route_pair(req: Request):
             raise Refuse("pending_full")
         c.execute(
             "INSERT INTO members (name, key_sha256) VALUES (?, ?) ON CONFLICT (name) DO UPDATE"
-            " SET key_sha256=excluded.key_sha256, session=NULL, last_seen=NULL, capabilities=NULL",
+            " SET key_sha256=excluded.key_sha256, session=NULL, last_seen=NULL, capabilities=NULL,"
+            " facts=NULL, facts_at=NULL",
             (obj["name"], obj["key_sha256"]),
         )
         req.hub.store.append(c, hub_message(obj["name"], "member", {"state": "pending"}))
@@ -655,12 +771,16 @@ def route_members(req: Request):
     with req.hub.store.read() as c:
         for r in c.execute("SELECT * FROM members ORDER BY name").fetchall():
             seen = r["last_seen"]
+            facts = json.loads(r["facts"]) if r["facts"] else {}
             members.append({
                 "name": r["name"],
                 "state": member_state(c, r["name"]),
                 "online": seen is not None and now - seen <= req.hub.offline_after,
                 "last_seen": seen,
                 "capabilities": json.loads(r["capabilities"]) if r["capabilities"] else None,
+                # Each fact sits flat in the entry, null for a member that sent none.
+                **{name: facts.get(name) for name in FACT_KEYS},
+                "facts_at": r["facts_at"],
             })
     return 200, {"members": members}
 
@@ -669,10 +789,13 @@ def route_hello(req: Request):
     obj = req.json()
     validate_hello(obj)
     session = new_id()
+    now = time.time()
+    facts = obj.get("facts")
     with req.hub.store.tx() as c:
         c.execute(
-            "UPDATE members SET session=?, last_seen=?, capabilities=? WHERE name=?",
-            (session, time.time(), json.dumps(obj["capabilities"]), req.identity),
+            "UPDATE members SET session=?, last_seen=?, capabilities=?, facts=?, facts_at=? WHERE name=?",
+            (session, now, json.dumps(obj["capabilities"]), None if facts is None else json.dumps(facts),
+             None if facts is None else now, req.identity),
         )
         for task in tasks_in_state(c, req.identity, "working"):
             body = {"state": "failed", "reason": "member_restarted"}
@@ -686,6 +809,20 @@ def touch_session(conn: sqlite3.Connection, req: Request) -> None:
     if not row["session"] or not hmac.compare_digest(row["session"], given):
         raise Refuse("stale_session")
     conn.execute("UPDATE members SET last_seen=? WHERE name=?", (time.time(), req.identity))
+
+
+def route_facts(req: Request):
+    """A member's fresh facts. The session, its tasks and their states stay as they are."""
+    obj = req.json()
+    require_fields(obj, ("facts",))
+    validate_facts(obj["facts"])
+    with req.hub.store.tx() as c:
+        touch_session(c, req)
+        c.execute(
+            "UPDATE members SET facts=?, facts_at=? WHERE name=?",
+            (json.dumps(obj["facts"]), time.time(), req.identity),
+        )
+    return 200, {"ok": True}
 
 
 def route_heartbeat(req: Request):
@@ -723,6 +860,11 @@ def route_post_status(req: Request):
     new_state = env["body"].get("state")
     if not isinstance(new_state, str):
         raise Refuse("bad_field:body")
+    if "proof" in env["body"]:
+        proof = env["body"]["proof"]
+        # A proof names a blob the member has already put on the hub.
+        if not (isinstance(proof, str) and HEX64_RE.fullmatch(proof) and (req.hub.blobs / proof).is_file()):
+            raise Refuse("bad_field:proof")
     with req.hub.store.tx() as c:
         touch_session(c, req)
         task = get_task(c, env["task_id"])
@@ -845,6 +987,7 @@ ROUTES = {
     "POST /v1/pair": ((), route_pair),
     "POST /v1/hello": (("member",), route_hello),
     "POST /v1/heartbeat": (("member",), route_heartbeat),
+    "POST /v1/facts": (("member",), route_facts),
     "GET /v1/tasks/next": (("member",), route_next),
     "POST /v1/tasks/<id>/status": (("member",), route_post_status),
     "POST /v1/tasks": (("orchestrator", "member"), route_post_task),
@@ -1056,9 +1199,27 @@ def load_hub_client(home: Path | None = None) -> Client:
     return Client(cfg["url"], cfg["pin"], key)
 
 
-def load_member_client(home: Path | None = None) -> Client:
-    cfg = load_config(Path(home or fleet_home()) / "member.json", ("hub", "pin", "name", "key"))
+def load_member_config(home: Path | None = None) -> dict:
+    """member.json: the four fields pair writes, and the optional true/false flags MEMBER_FLAGS."""
+    path = Path(home or fleet_home()) / "member.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise Refuse(f"no_config:{path.name}") from None
+    if not isinstance(data, dict) or not set(MEMBER_REQUIRED) <= set(data) <= set(MEMBER_REQUIRED + MEMBER_FLAGS):
+        raise Refuse(f"no_config:{path.name}")
+    for name in MEMBER_FLAGS:
+        if name in data and type(data[name]) is not bool:
+            raise Refuse(f"bad_config:{name}")
+    return data
+
+
+def member_client(cfg: dict) -> Client:
     return Client(cfg["hub"], cfg["pin"], cfg["key"], name=cfg["name"])
+
+
+def load_member_client(home: Path | None = None) -> Client:
+    return member_client(load_member_config(home))
 
 
 def hub_request(client: Client, method: str, path: str, body=None, raw: bytes | None = None):
@@ -1248,7 +1409,24 @@ def make_snapshot(
     return {"commit": commit, "tree": tree, "bundle": hashlib.sha256(data).hexdigest()}, data
 
 
+def run_options(args) -> dict:
+    """The optional run fields from ``--shard k/n``, ``--slot`` and ``--fresh-slot``, checked before any call."""
+    options = {}
+    if args.shard is not None:
+        match = SHARD_RE.fullmatch(args.shard)
+        if not match:
+            raise Refuse("bad_field:shard")
+        options["shard"] = {"k": int(match.group(1)), "n": int(match.group(2))}
+    if args.slot is not None:
+        options["slot"] = args.slot
+    if args.fresh_slot:
+        options["fresh_slot"] = True
+    check_run_options(options)
+    return options
+
+
 def cmd_run(args) -> int:
+    options = run_options(args)
     client = load_hub_client()
     repo = Path(args.repo)
     manifest = read_manifest(repo)
@@ -1256,7 +1434,7 @@ def cmd_run(args) -> int:
     allowed = list(dict.fromkeys(args.allow_path))
     refs, data = make_snapshot(repo, task, allow=tuple(allowed))
     api(client, "PUT", f"/v1/blobs/{refs['bundle']}", raw=data)
-    body = {"project": manifest["project"], "command": args.command, "timeout_s": args.timeout}
+    body = {"project": manifest["project"], "command": args.command, "timeout_s": args.timeout, **options}
     env = new_message("orchestrator", args.member, "run", body, task)
     env["refs"] = refs
     print_json({**api(client, "POST", "/v1/tasks", env), **refs, "allowed": allowed})
@@ -1327,7 +1505,7 @@ def cmd_send(args) -> int:
 def wait_result(info: dict) -> dict:
     status = info["status"]
     result = {"task": info["task"], "state": info["state"]}
-    for field in ("reason", "exit_code", "tree", "log", "duration_s"):
+    for field in ("reason", "exit_code", "tree", "log", "duration_s", "proof"):
         result[field] = status.get(field)
     if "capabilities" in status:
         result["capabilities"] = status["capabilities"]
@@ -1357,6 +1535,46 @@ def cmd_wait(args) -> int:
         Path(args.log).write_bytes(api(client, "GET", f"/v1/blobs/{info['status']['log']}"))
     print_json(wait_result(info))
     return code
+
+
+def write_file_atomic(path: Path, data: bytes) -> None:
+    """Write through a temp file in the same folder, so the path holds either nothing or all of the data."""
+    temp = path.parent / f".{path.name}.{new_id()}.tmp"
+    try:
+        temp.write_bytes(data)
+        os.replace(temp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            temp.unlink()
+        raise
+
+
+def cmd_fetch(args) -> int:
+    """Write a run's proof to ``--out``, after its hash and schema checks. The bytes are the proof blob's own."""
+    client = load_hub_client()
+    info = api(client, "GET", f"/v1/tasks/{args.task}")
+    proof = info["status"].get("proof")
+    if not (isinstance(proof, str) and HEX64_RE.fullmatch(proof)):
+        raise Refuse("fetch_bad:no_proof")
+    try:
+        data = api(client, "GET", f"/v1/blobs/{proof}")
+    except Refuse:
+        raise Refuse("fetch_bad:sha") from None
+    if not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != proof:
+        raise Refuse("fetch_bad:sha")
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Refuse("fetch_bad:schema") from None
+    if not (isinstance(parsed, dict) and parsed.get("schema") == PROOF_SCHEMA):
+        raise Refuse("fetch_bad:schema")
+    out = Path(args.out)
+    try:
+        write_file_atomic(out, data)
+    except OSError:
+        raise Refuse("fetch_bad:out") from None
+    print_json({"task": args.task, "proof": proof, "out": str(out)})
+    return 0
 
 
 def read_brief(path: str) -> str:
@@ -1497,6 +1715,91 @@ def capability_report() -> dict:
         return dict(zip(CAPABILITY_TOOLS, pool.map(tool_version, CAPABILITY_TOOLS)))
 
 
+_FLEET_VERSION: list[str] = []
+
+
+def fleet_version() -> str:
+    """The sha256 of this file as it was when the process first asked, so it names the code that runs."""
+    if not _FLEET_VERSION:
+        _FLEET_VERSION.append(hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+    return _FLEET_VERSION[0]
+
+
+def fact_text(value: str) -> str:
+    """A text fact: no path separator, at most FACT_TEXT_MAX characters, never empty."""
+    text = re.sub(r"[\\/]", "-", value or "").strip()[:FACT_TEXT_MAX]
+    return text or "unknown"
+
+
+def memory_gb() -> float | None:
+    """The machine's memory in GiB with one decimal, or None when the system will not say."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MemoryStatus()
+            status.dwLength = ctypes.sizeof(MemoryStatus)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            total = status.ullTotalPhys
+        else:
+            total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, OSError, ValueError):
+        return None
+    value = round(total / 1024 ** 3, 1)
+    return value if 0 <= value <= FACT_MEMORY_GB_MAX else None
+
+
+def load_average() -> float | None:
+    """The one-minute load average. None on Windows, which has none."""
+    if os.name == "nt":
+        return None
+    try:
+        value = round(os.getloadavg()[0], 2)
+    except (AttributeError, OSError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def member_facts(cfg: dict) -> dict:
+    """What a member reports about itself. ``cfg`` is member.json, which may set the two flags."""
+    return {
+        "os": sys.platform,
+        "os_release": fact_text(platform.platform()),
+        "arch": fact_text(platform.machine()),
+        "cores": min(max(os.cpu_count() or 1, 1), FACT_CORES_MAX),
+        "memory_gb": memory_gb(),
+        "load": load_average(),
+        "executables": sorted(tool for tool in set(FACT_TOOLS) if shutil.which(tool)),
+        "disposable": cfg.get("disposable", False),
+        "restorable": cfg.get("restorable", False),
+        "fleet_version": fleet_version(),
+    }
+
+
+def facts_refresh_s() -> float:
+    """Seconds between fact refreshes: FACTS_REFRESH_S, or the FLEET_FACTS_REFRESH_S environment value."""
+    value = os.environ.get("FLEET_FACTS_REFRESH_S")
+    if not value:
+        return FACTS_REFRESH_S
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise Refuse("bad_config:FLEET_FACTS_REFRESH_S") from None
+    if not (math.isfinite(seconds) and seconds > 0):
+        raise Refuse("bad_config:FLEET_FACTS_REFRESH_S")
+    return seconds
+
+
 def member_call(client: Client, method: str, path: str, body=None, raw: bytes | None = None):
     """api() that waits out network errors, so a result survives a Wi-Fi drop or a hub restart."""
     while True:
@@ -1506,6 +1809,48 @@ def member_call(client: Client, method: str, path: str, body=None, raw: bytes | 
             if e.code != "hub_unreachable":
                 raise
         time.sleep(RETRY_S)
+
+
+def member_hello(client: Client, facts: dict) -> bool:
+    """Open the member's session. Returns True when the hub took the facts. A hub from before the facts
+    refuses the field, and gets one hello without it; the member then sends no refresh."""
+    try:
+        reply = member_call(client, "POST", "/v1/hello", {"capabilities": client.capabilities, "facts": facts})
+    except Refuse as e:
+        if e.code != "unknown_field:facts":
+            raise
+        reply = member_call(client, "POST", "/v1/hello", {"capabilities": client.capabilities})
+        client.session = reply["session"]
+        return False
+    client.session = reply["session"]
+    return True
+
+
+def refresh_facts(client: Client, facts: dict) -> bool:
+    """Send fresh facts. Returns False when the hub has no facts route, so the refresh stops."""
+    try:
+        member_call(client, "POST", "/v1/facts", {"facts": facts})
+    except Refuse as e:
+        if e.code != "not_found":
+            raise
+        return False
+    return True
+
+
+def fact_refresher(client: Client, cfg: dict, period: float) -> None:
+    """Send the facts every ``period`` seconds, alongside any task. A refusal goes in the log once per code."""
+    last = None
+    while True:
+        time.sleep(period)
+        try:
+            if not refresh_facts(client, member_facts(cfg)):
+                print("fleet: the hub takes no fact refresh", file=sys.stderr, flush=True)
+                return
+            last = None
+        except Refuse as e:
+            if e.code != last:
+                print(f"fleet: fact refresh refused: {e.code}", file=sys.stderr, flush=True)
+            last = e.code
 
 
 def post_status(client: Client, task: dict, body: dict) -> None:
@@ -1521,11 +1866,16 @@ def execute_ping(client: Client, task: dict) -> dict:
 def prepare_slot(client: Client, task: dict) -> Path:
     """Put a task's snapshot in its project's slot, or refuse with the rejection reason.
 
-    The slot comes from git init, never a clone, so it has no remote. Ignored files stay.
+    The slot comes from git init, never a clone, so it has no remote. Ignored files stay, unless the task
+    asks for a fresh slot. A slot label gives the folder ``<project>@<label>``.
     """
-    slot = fleet_home() / "slots" / task["body"]["project"]
+    body = task["body"]
+    label = body.get("slot")
+    slot = fleet_home() / "slots" / (f"{body['project']}@{label}" if label else body["project"])
     slot.mkdir(parents=True, exist_ok=True)
     fetch_snapshot(client, task, slot)
+    if body.get("fresh_slot"):
+        git(slot, "clean", "-fdxq", refuse="tree_mismatch")
     return slot
 
 
@@ -1624,14 +1974,29 @@ def kill_group(proc: subprocess.Popen, log) -> None:
         pass
 
 
-def run_steps(steps: list[list[str]], cwd: Path, log_path: Path, timeout_s: int) -> tuple[int, str | None]:
-    """Run each step in order, with no shell and the member's environment. Returns exit code and reason.
+def step_env(shard: dict | None) -> dict:
+    """The member's environment for a step, with the shard names set from ``shard`` or, with no shard, removed."""
+    env = os.environ.copy()
+    for name in SHARD_ENV:
+        env.pop(name, None)
+    if shard:
+        env.update({
+            "FLEET_SHARD_INDEX": str(shard["k"]), "FLEET_SHARD_TOTAL": str(shard["n"]),
+            "FLEET_SHARD": f"{shard['k']}/{shard['n']}",
+        })
+    return env
+
+
+def run_steps(
+    steps: list[list[str]], cwd: Path, log_path: Path, timeout_s: int, env: dict | None = None,
+) -> tuple[int, str | None]:
+    """Run each step in order, with no shell and ``env``, or the member's environment. Returns exit code and reason.
     On POSIX each step leads a new session, so a timeout can signal its whole process group."""
     deadline = time.monotonic() + timeout_s
     with log_path.open("wb") as log:
         for argv in steps:
-            proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                    start_new_session=(os.name != "nt"))
+            proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, start_new_session=(os.name != "nt"))
             try:
                 code = proc.wait(max(deadline - time.monotonic(), 0))
             except subprocess.TimeoutExpired:
@@ -1648,31 +2013,122 @@ def log_tail(path: Path, limit: int | None = None) -> bytes:
         return f.read()
 
 
-def execute_run(client: Client, task: dict) -> dict:
-    started = time.monotonic()
+def result_target(slot: Path, rel: str) -> Path | None:
+    """The result file's real path, or None when a link takes it out of the slot."""
+    target = (slot / rel).resolve()
+    return target if target.is_relative_to(slot.resolve()) else None
+
+
+def clear_result(slot: Path, rel: str) -> None:
+    """Remove a result file an earlier run left, so the proof reads only this run's. Never a folder, and never
+    a file outside the slot."""
+    target = result_target(slot, rel)
+    if target is not None and target.is_file():
+        with contextlib.suppress(FileNotFoundError):
+            target.unlink()
+
+
+def refuse_constant(name: str):
+    raise ValueError(f"not JSON: {name}")
+
+
+def read_result(slot: Path, rel: str) -> tuple[object, str | None, str | None]:
+    """The result file's JSON value and sha256, or (None, None, the error code)."""
+    target = result_target(slot, rel)
+    if target is None:
+        return None, None, "result_outside_slot"
+    if not target.exists():
+        return None, None, "result_absent"
+    if not target.is_file():
+        return None, None, "result_not_json"
     try:
+        size = target.stat().st_size
+        with target.open("rb") as f:
+            data = f.read(RESULT_MAX_BYTES + 1)
+    except OSError:
+        return None, None, "result_absent"
+    if size > RESULT_MAX_BYTES or len(data) > RESULT_MAX_BYTES:
+        print(
+            f"limit_applied limit_name=RESULT_MAX_BYTES configured_value={RESULT_MAX_BYTES}"
+            f" observed_value={max(size, len(data))} window=run", file=sys.stderr, flush=True,
+        )
+        return None, None, "result_too_large"
+    try:
+        value = json.loads(data.decode("utf-8"), parse_constant=refuse_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, None, "result_not_json"
+    return value, hashlib.sha256(data).hexdigest(), None
+
+
+def canonical_json(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def put_blob(client: Client, data: bytes) -> str:
+    sha = hashlib.sha256(data).hexdigest()
+    member_call(client, "PUT", f"/v1/blobs/{sha}", raw=data)
+    return sha
+
+
+def execute_run(client: Client, task: dict) -> dict:
+    """Run a task's command in its slot. A run that started gets a proof: a JSON blob of what ran where, its
+    result and the result file's JSON, which the status names."""
+    started, started_at = time.monotonic(), now_iso()
+    body = task["body"]
+    try:
+        check_run_options(body)
         slot = prepare_slot(client, task)
         steps = resolve_command(slot, task)
+        rel = read_manifest(slot).get("results", {}).get(body["command"])
+        if rel:
+            clear_result(slot, rel)
     except Refuse as e:
         return {"state": "rejected", "reason": e.code}
     logs = fleet_home() / "logs"
     logs.mkdir(exist_ok=True)
     log_path = logs / f"{task['task_id']}.log"
-    exit_code, reason = run_steps(steps, slot, log_path, task["body"]["timeout_s"])
-    data = log_tail(log_path)
-    sha = hashlib.sha256(data).hexdigest()
-    member_call(client, "PUT", f"/v1/blobs/{sha}", raw=data)
+    exit_code, reason = run_steps(steps, slot, log_path, body["timeout_s"], env=step_env(body.get("shard")))
+    duration = round(time.monotonic() - started, 3)
+    ended_at = now_iso()
+    log_sha = put_blob(client, log_tail(log_path))
     # A process the command left running can still hold the file open.
     with contextlib.suppress(OSError):
         log_path.unlink()
-    return {
+    result, result_sha, result_error = read_result(slot, rel) if rel else (None, None, None)
+    status = {
         "state": "failed" if reason else "completed",
         "reason": reason,
         "exit_code": exit_code,
-        "log": sha,
+        "log": log_sha,
         "tree": task["refs"]["tree"],
-        "duration_s": round(time.monotonic() - started, 3),
+        "duration_s": duration,
     }
+    proof = {
+        "schema": PROOF_SCHEMA,
+        "task": task["task_id"],
+        "member": client.name,
+        "project": body["project"],
+        "command": body["command"],
+        "tree": task["refs"]["tree"],
+        "platform": {"sys_platform": sys.platform, "machine": platform.machine()},
+        "os_release": fact_text(platform.platform()),
+        "fleet_version": fleet_version(),
+        "shard": body.get("shard"),
+        "slot": body.get("slot"),
+        "fresh_slot": body.get("fresh_slot", False),
+        "state": status["state"],
+        "reason": reason,
+        "exit_code": exit_code,
+        "duration_s": duration,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "log_sha256": log_sha,
+        "result": result,
+        "result_sha256": result_sha,
+        "result_error": result_error,
+    }
+    status["proof"] = put_blob(client, canonical_json(proof))
+    return status
 
 
 def agent_folder(run: str) -> Path:
@@ -2194,11 +2650,12 @@ def execute_task(client: Client, task: dict) -> None:
         post_status(client, task, {**kept, "reason": "output_withheld"})
 
 
-def member_loop(client: Client, poll: float) -> int:
+def member_loop(client: Client, poll: float, cfg: dict | None = None, refresh_s: float = FACTS_REFRESH_S) -> int:
+    cfg = cfg or {}
     client.poll = poll
     client.capabilities = capability_report()
-    reply = member_call(client, "POST", "/v1/hello", {"capabilities": client.capabilities})
-    client.session = reply["session"]
+    if member_hello(client, member_facts(cfg)):
+        threading.Thread(target=fact_refresher, args=(client, cfg, refresh_s), daemon=True).start()
     print(f"fleet member {client.name} online", flush=True)
     while True:
         task = member_call(client, "GET", "/v1/tasks/next")["task"]
@@ -2209,7 +2666,10 @@ def member_loop(client: Client, poll: float) -> int:
 
 
 def cmd_member(args) -> int:
-    return member_loop(load_member_client(), args.poll)
+    # Both checks run before any call, so a bad flag or period stops the start with exit 2.
+    cfg = load_member_config()
+    refresh_s = facts_refresh_s()
+    return member_loop(member_client(cfg), args.poll, cfg, refresh_s)
 
 
 def parse_name(value: str) -> str:
@@ -2261,6 +2721,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--repo", required=True)
     run.add_argument("command", type=parse_name)
     run.add_argument("--timeout", type=int, default=DEFAULT_RUN_TIMEOUT_S)
+    run.add_argument("--shard", metavar="K/N", help=f"Run shard K of N (1 <= K <= N <= {SHARD_MAX}); each step "
+                     "gets FLEET_SHARD_INDEX, FLEET_SHARD_TOTAL and FLEET_SHARD")
+    run.add_argument("--slot", metavar="LABEL", help="Run in the slot <project>@<label>, a folder of its own")
+    run.add_argument("--fresh-slot", action="store_true", help="Remove the slot's ignored files before the run")
     run.add_argument(
         "--allow-path", action="append", default=[], metavar="PATH",
         help="An exact path of the snapshot or its history that the secret-name rule lets through for this job; "
@@ -2299,6 +2763,10 @@ def build_parser() -> argparse.ArgumentParser:
     result.add_argument("run", type=parse_name)
     result.add_argument("--repo", required=True)
     result.set_defaults(fn=cmd_result)
+    fetch = sub.add_parser("fetch", help="Write a run's proof to a file, after its hash and schema checks")
+    fetch.add_argument("task")
+    fetch.add_argument("--out", required=True)
+    fetch.set_defaults(fn=cmd_fetch)
     publish = sub.add_parser("publish", help="Store a repo's .agent/fleet.json in the hub")
     publish.add_argument("--repo", required=True)
     publish.set_defaults(fn=cmd_publish)
@@ -2311,8 +2779,23 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# argparse reads a value that starts with "-" as an option. The values of these options get their own check,
+# which refuses a bad one with its closed code, so each is joined to its option before parsing.
+DASH_VALUE_OPTIONS = ("--shard", "--slot")
+
+
+def join_dash_values(argv: list[str]) -> list[str]:
+    if not argv or argv[0] != "run":
+        return argv
+    joined, words = [], iter(argv)
+    for word in words:
+        value = next(words, None) if word in DASH_VALUE_OPTIONS else None
+        joined.append(word if value is None else f"{word}={value}")
+    return joined
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = build_parser().parse_args(join_dash_values(sys.argv[1:] if argv is None else list(argv)))
     try:
         return args.fn(args)
     except Refuse as e:
