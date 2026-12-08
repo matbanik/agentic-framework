@@ -43,7 +43,7 @@ The portable operating contract. Read linked procedures when triggered; a link d
 
 - **D6_ADOPTER_ARGV:** [.agent/docs/commands.md](.agent/docs/commands.md) registers project-owned static, targeted, full and optional runtime checks. PROFILE D6 defines command/procedure, cwd, scope, blocking status, expected result and shell. No universal product validator is supplied.
 - Run static then targeted checks for affected behavior, shared fixtures and configuration. After a blocking failure, later unexecuted stages are `not_run`. Partial output never counts as a full-gate pass.
-- Before final implementation review, run one fresh full gate on the final review state. Bind evidence to relevant code, tests, config, environment and external inputs. Changes invalidate affected evidence; rerun full when that state changes. Cached/snapshot-only evidence cannot satisfy this gate.
+- Inside the review rounds, run static and targeted checks only. After the final implementation review approves, run one fresh D6 full gate once on the approved state. Bind evidence to relevant code, tests, config, environment and external inputs. A change after approval invalidates the approval and its evidence: run a new review round, then the full gate again. Cached/snapshot-only evidence cannot satisfy this gate.
 - Intermediate reuse requires proven complete input identity; otherwise rerun. Snapshot/lease/hook mechanisms are not shipped enforcement in this migration.
 - Coverage floors, integration scope, timeouts and runtime budgets belong to adopters. Follow [.agent/docs/testing-strategy.md](.agent/docs/testing-strategy.md) and the quality-gate skill; do not transplant another product's numbers/package prefixes.
 
