@@ -90,6 +90,17 @@ param(
     [Parameter(Mandatory = $false)]
     [string]$WorkingDirectory = '{{PROJECT_ROOT}}',
 
+    # The repository this dispatch belongs to. WorkingDirectory, OutputSchema and
+    # a repository-held PromptFile must sit under it or under one of the
+    # worktrees git lists for it (an executor worktree lives beside the main tree).
+    [Parameter(Mandatory = $false)]
+    [string]$RepoRoot = '{{PROJECT_ROOT}}',
+
+    # Check the arguments and paths, print `dispatch_args_ok` and exit 0 without
+    # resolving codex, creating a directory, or starting a process.
+    [Parameter(Mandatory = $false)]
+    [switch]$ValidateOnly,
+
     [Parameter(Mandatory = $false)]
     [string]$CodexExecutable = 'codex',
 
@@ -528,6 +539,164 @@ function Get-PhysicalPath {
         }
     }
     return [System.IO.Path]::GetFullPath($resolved).Replace('\', '/')
+}
+
+function Test-UnderAcceptedRoot {
+    # True when the canonical $Path equals, or sits under, one of the canonical $Roots.
+    param(
+        [string]$Path,
+        [string[]]$Roots
+    )
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+    foreach ($root in $Roots) {
+        if ([string]::IsNullOrEmpty($root)) { continue }
+        if ($Path -eq $root -or $Path.StartsWith($root + "/", [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-AcceptedRepoRoots {
+    # The canonical repository root followed by every worktree git lists for it.
+    # A root git cannot describe, and a listed path that cannot be resolved,
+    # contribute nothing: the set only ever shrinks on a failure.
+    # D1 (MEU-950, AG3-D5): then the root of $CanonicalWorkDir when that folder, or
+    # its nearest ancestor that holds a .git entry, is a scratch clone or a gate
+    # candidate of this repository made by tools/executor_worktree.py. A clone sits
+    # strictly under <RepoRoot>-wt/.clones/ and holds .git/scratch-clone.json
+    # (exactly the PK3 keys, schema scratch-clone/1) whose main resolves to the
+    # canonical root. A candidate sits strictly under <RepoRoot>-wt/.gate-candidates/
+    # and holds .git/gate-candidate.json (exactly the PK3 keys, schema
+    # gate-candidate/1) whose clone is such a clone. A marker that does not parse,
+    # names another repository or sits outside its folder adds nothing.
+    param(
+        [string]$CanonicalRepoRoot,
+        [string]$CanonicalWorkDir = ""
+    )
+
+    function Read-DispatchTargetMarker {
+        # The marker object of $Folder/.git/$Name, or $null when the folder has no
+        # real .git folder or the marker is not a JSON object with exactly $Keys
+        # and the string schema $Schema.
+        param([string]$Folder, [string]$Name, [string[]]$Keys, [string]$Schema)
+        $gitDir = Join-Path $Folder '.git'
+        if (-not (Test-Path -LiteralPath $gitDir -PathType Container)) { return $null }
+        try {
+            $gitItem = Get-Item -LiteralPath $gitDir -Force -ErrorAction Stop
+        } catch {
+            return $null
+        }
+        if (($gitItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
+        $markerFile = Join-Path $gitDir $Name
+        if (-not (Test-Path -LiteralPath $markerFile -PathType Leaf)) { return $null }
+        try {
+            $text = [System.IO.File]::ReadAllText($markerFile, [System.Text.Encoding]::UTF8)
+            $data = $text | ConvertFrom-Json -ErrorAction Stop
+        } catch {
+            return $null
+        }
+        if ($data -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        $names = @($data.PSObject.Properties | ForEach-Object { [string]$_.Name } | Sort-Object)
+        $wanted = @($Keys | Sort-Object)
+        if (($names -join "`n") -cne ($wanted -join "`n")) { return $null }
+        if ($data.schema -isnot [string] -or $data.schema -cne $Schema) { return $null }
+        return $data
+    }
+
+    function Test-StrictlyUnderFolder {
+        # True when the canonical $Path sits strictly under the canonical $Folder.
+        param([string]$Path, [string]$Folder)
+        if ([string]::IsNullOrEmpty($Path) -or [string]::IsNullOrEmpty($Folder)) { return $false }
+        return $Path.StartsWith($Folder + "/", [System.StringComparison]::OrdinalIgnoreCase)
+    }
+
+    function Test-ScratchCloneOf {
+        # True when the canonical $Folder is a scratch clone of the canonical root.
+        param([string]$Folder, [string]$CloneFolder, [string]$Root)
+        if (-not (Test-StrictlyUnderFolder -Path $Folder -Folder $CloneFolder)) { return $false }
+        $marker = Read-DispatchTargetMarker -Folder $Folder -Name 'scratch-clone.json' `
+            -Keys @('schema', 'main', 'slug', 'parent', 'created') -Schema 'scratch-clone/1'
+        if ($null -eq $marker -or $marker.main -isnot [string] -or [string]::IsNullOrWhiteSpace($marker.main)) {
+            return $false
+        }
+        try {
+            $markerMain = Get-PhysicalPath $marker.main
+        } catch {
+            return $false
+        }
+        return ($markerMain -eq $Root)
+    }
+
+    function Test-GateCandidateOf {
+        # True when the canonical $Folder is a gate candidate whose clone is a
+        # scratch clone of the canonical root.
+        param([string]$Folder, [string]$CandidateFolder, [string]$CloneFolder, [string]$Root)
+        if (-not (Test-StrictlyUnderFolder -Path $Folder -Folder $CandidateFolder)) { return $false }
+        $marker = Read-DispatchTargetMarker -Folder $Folder -Name 'gate-candidate.json' `
+            -Keys @('schema', 'parent', 'tree', 'batch_sha256', 'clone', 'plan') -Schema 'gate-candidate/1'
+        if ($null -eq $marker -or $marker.clone -isnot [string] -or [string]::IsNullOrWhiteSpace($marker.clone)) {
+            return $false
+        }
+        try {
+            $markerClone = Get-PhysicalPath $marker.clone
+        } catch {
+            return $false
+        }
+        return (Test-ScratchCloneOf -Folder $markerClone -CloneFolder $CloneFolder -Root $Root)
+    }
+
+    $roots = New-Object System.Collections.Generic.List[string]
+    $roots.Add($CanonicalRepoRoot)
+    $listing = @()
+    try {
+        $listing = @(& git -C $CanonicalRepoRoot worktree list --porcelain 2>$null)
+        if ($LASTEXITCODE -ne 0) { $listing = @() }
+    } catch {
+        $listing = @()
+    }
+    foreach ($entry in $listing) {
+        $line = [string]$entry
+        if (-not $line.StartsWith('worktree ', [System.StringComparison]::Ordinal)) { continue }
+        try {
+            $worktreeRoot = Get-PhysicalPath $line.Substring(9)
+        } catch {
+            continue
+        }
+        if (-not [string]::IsNullOrEmpty($worktreeRoot) -and -not $roots.Contains($worktreeRoot)) {
+            $roots.Add($worktreeRoot)
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($CanonicalWorkDir) -or [string]::IsNullOrEmpty($CanonicalRepoRoot)) {
+        return $roots.ToArray()
+    }
+    try {
+        $worktreeParent = Get-PhysicalPath ($CanonicalRepoRoot.TrimEnd('/') + '-wt')
+        $cloneFolder = Get-PhysicalPath ($worktreeParent + '/.clones')
+        $candidateFolder = Get-PhysicalPath ($worktreeParent + '/.gate-candidates')
+    } catch {
+        return $roots.ToArray()
+    }
+    # The nearest folder at or above the working directory that holds a .git entry
+    # is the one repository top that can be the clone or the candidate.
+    $folder = $CanonicalWorkDir.TrimEnd('/')
+    while (-not [string]::IsNullOrEmpty($folder)) {
+        if (Test-Path -LiteralPath (Join-Path $folder '.git')) {
+            $isTarget = (Test-ScratchCloneOf -Folder $folder -CloneFolder $cloneFolder -Root $CanonicalRepoRoot) -or
+                (Test-GateCandidateOf -Folder $folder -CandidateFolder $candidateFolder -CloneFolder $cloneFolder -Root $CanonicalRepoRoot)
+            if ($isTarget -and -not $roots.Contains($folder)) {
+                $roots.Add($folder)
+            }
+            break
+        }
+        $up = [System.IO.Path]::GetDirectoryName($folder)
+        if ([string]::IsNullOrEmpty($up)) { break }
+        $up = $up.Replace('\', '/').TrimEnd('/')
+        if ($up -eq $folder) { break }
+        $folder = $up
+    }
+    return $roots.ToArray()
 }
 
 # Every path argument is checked once, before any use. The characters below
@@ -978,9 +1147,14 @@ if (-not (Test-Path $canonicalWorkDir)) {
     [Console]::Error.WriteLine("WorkingDirectory does not exist.")
     exit 1
 }
-$canonicalRepoRoot = Get-PhysicalPath "{{PROJECT_ROOT}}"
-if (-not ($canonicalWorkDir -eq $canonicalRepoRoot -or $canonicalWorkDir.StartsWith($canonicalRepoRoot + "/", [System.StringComparison]::OrdinalIgnoreCase))) {
-    [Console]::Error.WriteLine("WorkingDirectory must be under the repository root.")
+$canonicalRepoRoot = Get-PhysicalPath $RepoRoot
+if ([string]::IsNullOrEmpty($canonicalRepoRoot) -or -not (Test-Path -LiteralPath $canonicalRepoRoot -PathType Container)) {
+    [Console]::Error.WriteLine("RepoRoot does not exist.")
+    exit 1
+}
+$acceptedRoots = @(Get-AcceptedRepoRoots -CanonicalRepoRoot $canonicalRepoRoot -CanonicalWorkDir $canonicalWorkDir)
+if (-not (Test-UnderAcceptedRoot -Path $canonicalWorkDir -Roots $acceptedRoots)) {
+    [Console]::Error.WriteLine("WorkingDirectory must be under the repository root or one of its worktrees.")
     exit 1
 }
 
@@ -991,8 +1165,8 @@ if (-not [string]::IsNullOrEmpty($OutputSchema)) {
         [Console]::Error.WriteLine("OutputSchema file does not exist.")
         exit 1
     }
-    if (-not ($canonicalSchema -eq $canonicalRepoRoot -or $canonicalSchema.StartsWith($canonicalRepoRoot + "/", [System.StringComparison]::OrdinalIgnoreCase))) {
-        [Console]::Error.WriteLine("OutputSchema must be under the repository root.")
+    if (-not (Test-UnderAcceptedRoot -Path $canonicalSchema -Roots $acceptedRoots)) {
+        [Console]::Error.WriteLine("OutputSchema must be under the repository root or one of its worktrees.")
         exit 1
     }
 }
@@ -1004,12 +1178,20 @@ if (-not [string]::IsNullOrEmpty($PromptFile)) {
         [Console]::Error.WriteLine("PromptFile does not exist.")
         exit 1
     }
-    $inRepo = ($canonicalPromptFile -eq $canonicalRepoRoot -or $canonicalPromptFile.StartsWith($canonicalRepoRoot + "/", [System.StringComparison]::OrdinalIgnoreCase))
+    $inRepo = Test-UnderAcceptedRoot -Path $canonicalPromptFile -Roots $acceptedRoots
     $inTemp = ($canonicalPromptFile -eq $parentOutputDir -or $canonicalPromptFile.StartsWith($parentOutputDir + "/", [System.StringComparison]::OrdinalIgnoreCase))
     if (-not ($inRepo -or $inTemp)) {
-        [Console]::Error.WriteLine("PromptFile must be under the repository root or {{RECEIPTS_DIR}}.")
+        [Console]::Error.WriteLine("PromptFile must be under the repository root or one of its worktrees, or {{RECEIPTS_DIR}}.")
         exit 1
     }
+}
+
+# -ValidateOnly stops here. Every argument and path rule above has passed, and
+# nothing below has been touched: the benchmark contract, the codex executable,
+# the version preflight, the run directory, the CLI.
+if ($ValidateOnly) {
+    [Console]::Out.WriteLine("dispatch_args_ok")
+    exit 0
 }
 
 # Validate the opt-in standalone benchmark contract after all paths have been

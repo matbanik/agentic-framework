@@ -259,15 +259,19 @@ because the ledger counted a dispatch it permitted. So the kind carries a floor:
 
 Include the handoff's evidence.v1 records: command/procedure, exit/result, selected scope,
 input identity and pasted decisive output. Promote the final verdict/findings into the
-rolling repository review before raw-log retention removes working files. Verify current
-D6 identity; stale or missing full evidence requires a fresh run. Independent targeted
-probes supplement established full evidence. See execution-critical-review.
+rolling repository review before raw-log retention removes working files. Inside the review
+rounds, verify the targeted evidence against current D6 identity; the reviewer does not ask
+for full evidence, because the one full gate (H1-2) runs after approval. Stale targeted
+evidence requires a fresh targeted run. Independent targeted probes test the claims. See
+execution-critical-review.
 
 Dispatch containment is physical, not a temp/tmp name ban: output under RECEIPTS_DIR,
 cwd/schema under PROJECT_ROOT, prompt under either root. Keep fixture temp cleanup separate.
 Do not replace framework wrappers with product copies: framework Kind is
 plan|execution|discovery|handoff|multi-handoff and binds intent/vendor/usage to the ledger.
 Usage is recorded before retention. A successful process exit alone is not approval.
+
+When the project runs in an executor worktree (`tools/executor_worktree.py`), the reviewer runs with `-WorkingDirectory` set to that worktree, the tree of record the gate ran on; the wrapper accepts the `-RepoRoot` (default `{{PROJECT_ROOT}}`) and any git worktree of it, and `-ValidateOnly` checks the arguments (`dispatch_args_ok`) without launching Codex. A scratch clone (`<RepoRoot>-wt/.clones/<slug>`) or a gate candidate (`<RepoRoot>-wt/.gate-candidates/<slug>`) made by `tools/executor_worktree.py` is also accepted as `-WorkingDirectory`, checked by its marker in `.git` (`scratch-clone.json` whose `main` is the `-RepoRoot`, or `gate-candidate.json` whose `clone` is such a clone); on the replay route the worker review runs in the clone and the integration review in the candidate, each with the `-AuthorVendor` of its delta (`tools/result_snapshot.py brief` prints one `dispatch <delta> -AuthorVendor <vendor>` line per vendor). Before the worker review dispatch, choose its `-DispatchId` and run `tools/result_snapshot.py seen --clone <clone> --out <file> --dispatch-dir <OutputDir>/<DispatchId>`; `brief --dispatch-dir <OutputDir>/<DispatchId>` writes the integration record `<out>.seen.json`. Take the record before the dispatch starts, once per `-DispatchId`: `seen` and `brief` refuse a folder that is there (`seen_late`) and a folder that another record claimed (`dispatch_claimed`). Name the folder in one canonical spelling: a name part that ends in a dot or a space, or a last part that is not a `-DispatchId`, is refused (`dispatch_bad`), because Windows reads it as another spelling of a folder. Record each approved review with `tools/result_snapshot.py review --verdict <OutputDir>/<DispatchId>/final.json --seen <file>` of the record that its dispatch read, so the review key is the input that the reviewer saw; an older verdict, or one from another dispatch folder, is refused.
 
 ### Routine Code Review (use the verified adopter sandbox)
 

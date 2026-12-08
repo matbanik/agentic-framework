@@ -248,6 +248,6 @@ Bind checks to PROFILE D6: static, targeted, fresh full and optional runtime. Re
 or manual procedure, cwd, selected scope (including shared fixtures/configuration), blocking
 status, expected result, native shell and evidence.v1 output. Define how current input
 identity is obtained independently for code/tests/config/environment/external inputs.
-The final implementation review follows one fresh full gate; partial/cache/snapshot-only
-output cannot satisfy it. Disable intermediate reuse until identity is implemented.
+Inside the review rounds the static and targeted checks run; after approval, one fresh full
+gate runs once (H1-2), and partial/cache/snapshot-only output cannot satisfy it. Disable intermediate reuse until identity is implemented.
 Non-software plans use actual acceptance observations. D9=no omits MEU tools/state updates.

@@ -34,13 +34,13 @@ Update completed implementation rows only with durable evidence. Do not mark unf
 
 Complete applicable SSOT/current-focus/generated-contract updates before the final gate. With D9=no, omit MEU commands. Do not mark a MEU approved before independent approval; use its actual pre-review state.
 
-Run one fresh D6 full gate on the final review inputs after corrections. Record complete input identity and promote evidence into the handoff before dispatch. A targeted pass, cache hit or snapshot-only run is insufficient. Earlier full evidence may be retained only when it is the same fresh final run and identity is independently established; otherwise rerun.
+Run the D6 static and targeted checks on the handoff state after corrections. Record complete input identity and promote evidence into the handoff before dispatch. Inside the review rounds these checks are the review input. After approval, one fresh D6 full gate runs once (H1-2); a targeted pass, cache hit or snapshot-only run never counts as that gate. Earlier full evidence may be retained only when it is the same fresh run and identity is independently established; otherwise rerun.
 
-Read the handoff template and latest peer, include every plan AC and observed Red/Green/full results, then validate handoff structure, AC coverage, blocked records and full evidence with the shipped validators. Re-read task.md: implementation/H1 rows must be resolved; review/H2 rows correctly remain pending.
+Read the handoff template and latest peer, include every plan AC and observed Red/Green results, then validate handoff structure, AC coverage, blocked records and full evidence with the shipped validators. Re-read task.md: implementation/H1 rows must be resolved; review/H2 rows correctly remain pending.
 
 ## 6. Review and H2
 
-Continue into execution-session's independent review/correction loop, respecting EGRESS_PRECEDENCE and ledger limits. The handoff exists first. Implementor verification is not independent approval. If fixes change validation inputs, rerun affected checks and a fresh full gate before re-review.
+Continue into execution-session's independent review/correction loop, respecting EGRESS_PRECEDENCE and ledger limits. The handoff exists first. Implementor verification is not independent approval. If fixes change validation inputs, rerun the affected targeted checks before re-review; the one full gate runs after approval (H1-2).
 
 After approved review, finish reflection, honest Instruction Coverage YAML from the current registry/schema, metrics and commit-message preparation. Re-read task.md and apply completion-preflight. No auto-commit.
 

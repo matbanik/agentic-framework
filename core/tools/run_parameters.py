@@ -46,6 +46,8 @@ Test seams (read only in a marked store, ``run-parameters.fixture=true`` in the 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import contextlib
 import hashlib
 import importlib.util
@@ -3274,6 +3276,58 @@ def _task_store_seq(carriers: Carriers, seq: int) -> None:
         _edit_frontmatter(carriers.task_path, store_seq=seq)
 
 
+def _store_seq_of(data: bytes) -> int | None:
+    """The integer ``store_seq`` of a task.md's frontmatter; None for any other shape."""
+    try:
+        meta = _frontmatter(data.decode("utf-8"))
+    except (UnicodeDecodeError, Refusal):
+        return None
+    if meta is None:
+        return None
+    value = meta.get("store_seq")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def packet_before_reserve(
+    blob: bytes, tree: bytes, consumed: object
+) -> dict[str, Any] | None:
+    """Name a task.md packet blob that was built before a ``reserve`` raised its store_seq.
+
+    ``blob`` is the packet's task.md bytes, ``tree`` the working tree's, ``consumed``
+    the plan's act map (act -> ``{"op_id", "state", "ts", "seq"}``). Returns
+    ``{"packet_seq", "tree_seq", "reservations": [{"act", "op_id", "seq"}, ...]}``
+    (every reservation with ``seq`` above the packet's value, in ``seq`` order) when
+    both frontmatters hold an integer ``store_seq``, the packet's is lower, and such a
+    reservation exists. Returns None in every other case; never raises (KI
+    FINALIZE-RESERVE-AFTER-PACKET-STORE-SEQ, PE2-D3).
+    """
+    packet_seq = _store_seq_of(blob)
+    tree_seq = _store_seq_of(tree)
+    if packet_seq is None or tree_seq is None or packet_seq >= tree_seq:
+        return None
+    if not isinstance(consumed, Mapping):
+        return None
+    reservations: list[dict[str, Any]] = []
+    for act, entry in cast(Mapping[object, object], consumed).items():
+        if not isinstance(entry, Mapping):
+            continue
+        record = cast(Mapping[str, object], entry)
+        seq = record.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= packet_seq:
+            continue
+        reservations.append({"act": str(act), "op_id": record.get("op_id"), "seq": seq})
+    if not reservations:
+        return None
+    reservations.sort(key=lambda item: cast(int, item["seq"]))
+    return {
+        "packet_seq": packet_seq,
+        "tree_seq": tree_seq,
+        "reservations": reservations,
+    }
+
+
 def _check_context(
     store: Store, plan: str, act: str, policy: Mapping[str, Any]
 ) -> None:
@@ -5047,6 +5101,50 @@ def _differences(
     )
 
 
+def _refuse_packet_before_reserve(
+    repo: Repo,
+    plan: str,
+    carriers: Carriers,
+    packet: Mapping[str, Any],
+    consumed: object,
+) -> None:
+    """Refuse ``binding`` when the last publishing packet's task.md predates a reserve.
+
+    Runs before the read-set snapshot and before any validator, so the refusal
+    writes no receipt and no failure record (PE2-D3).
+    """
+    try:
+        rel = carriers.task_path.resolve().relative_to(repo.top.resolve()).as_posix()
+    except (OSError, ValueError):
+        rel = f"docs/execution/plans/{plan}/task.md"
+    entries = packet.get("entries")
+    if not isinstance(entries, list):
+        return
+    for entry in cast(list[object], entries):
+        if not isinstance(entry, Mapping):
+            continue
+        record = cast(Mapping[str, object], entry)
+        data = record.get("data")
+        if record.get("path") != rel or not isinstance(data, str):
+            continue
+        try:
+            blob = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError):
+            return
+        tree = _read_bytes(repo.top / rel)
+        if tree is None:
+            return
+        found = packet_before_reserve(blob, tree, consumed)
+        if found is not None:
+            first = cast(list[dict[str, Any]], found["reservations"])[0]
+            raise Refusal(
+                "binding",
+                f"packet_before_reserve:{rel}:{found['packet_seq']}"
+                f"<{found['tree_seq']}:{first['act']}",
+            )
+        return
+
+
 def _produce(repo: Repo, plan: str) -> Outcome:
     """``final --produce``: validate a snapshot of the read set and write the receipt."""
     _gate(repo, None)
@@ -5080,6 +5178,14 @@ def _produce(repo: Repo, plan: str) -> Outcome:
     last_op = next(
         (op for op in reversed(publishing) if op["act"] == "finalize"), None
     ) or (publishing[-1] if publishing else None)
+    if last_op is not None and isinstance(last_op["packet"], dict):
+        _refuse_packet_before_reserve(
+            repo,
+            plan,
+            carriers,
+            cast(Mapping[str, Any], last_op["packet"]),
+            cast(dict[str, Any], _grant["consumed"]).get(plan, {}) if _grant else {},
+        )
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
         snapshot = Path(work) / "tree"
         sources: list[tuple[str, Path]] = []

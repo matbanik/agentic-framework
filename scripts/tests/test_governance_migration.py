@@ -181,7 +181,9 @@ class AdoptionTests(unittest.TestCase):
         if not pwsh:
             self.skipTest("PowerShell unavailable; Windows wrapper behavior not measured")
         source = (ROOT / "core/tools/Invoke-CodexDispatch.ps1").read_text(encoding="utf-8-sig")
-        function = re.search(r"^function Get-PhysicalPath \{.*?^\}", source, re.MULTILINE | re.DOTALL).group()
+        function = "\n".join(
+            re.search(rf"^function {name} \{{.*?^\}}", source, re.MULTILINE | re.DOTALL).group()
+            for name in ("Get-PhysicalPath", "Test-UnderAcceptedRoot", "Get-AcceptedRepoRoots"))
         checks = source[source.index("# Validate OutputDir"):source.index("# Validate the opt-in standalone benchmark contract")]
         with tempfile.TemporaryDirectory(prefix="dispatch contract ") as tmp:
             base = Path(tmp)
@@ -192,12 +194,13 @@ class AdoptionTests(unittest.TestCase):
                 (directory / "schema.json").write_text("{}")
             script = base / "check.ps1"
             script.write_text(function + '\n$OutputDir=$env:MIG_OUTPUT; $WorkingDirectory=$env:MIG_CWD; '
+                              '$RepoRoot=$env:MIG_REPO; '
                               '$PromptFile=$env:MIG_PROMPT; $OutputSchema=$env:MIG_SCHEMA; '
                               '$Mode="ReviewReadOnly"; $ApiKeyEnvVar=""\n' +
                               checks.replace("{{RECEIPTS_DIR}}", receipts.as_posix()).replace("{{PROJECT_ROOT}}", repo.as_posix()) +
                               '\nWrite-Output "PATHS-OK"; exit 0\n', encoding="utf-8")
             env = os.environ.copy()
-            env.update(MIG_OUTPUT=str(receipts / "tmp"), MIG_CWD=str(repo),
+            env.update(MIG_OUTPUT=str(receipts / "tmp"), MIG_CWD=str(repo), MIG_REPO=str(repo),
                        MIG_PROMPT=str(repo / "_tmp-prompt.md"), MIG_SCHEMA=str(repo / "schema.json"))
             cases = [("repo prompt", {}, 0), ("receipt prompt", {"MIG_PROMPT": str(receipts / "_tmp-prompt.md")}, 0),
                      ("outside prompt", {"MIG_PROMPT": str(outside / "_tmp-prompt.md")}, 1),

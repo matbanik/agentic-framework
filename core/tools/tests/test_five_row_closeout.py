@@ -66,7 +66,10 @@ Contracts (Green follows these):
     parameters`` and ``#### 5d. Commit the approved plan (PC)`` headings stay.
 15. ``C_TABLE`` commands. The C4 and C5 rows together hold ``candidate``, ``full gate``,
     ``manifest``, ``commit_batch.py``, ``finalize`` and ``final audit`` (no case).
-16. ``session-grouping.md`` names ``needs`` (as `` `needs` `` or ``needs:``) and the
+    The C3 row holds ``FACTS_FILL --cutoff C3`` before ``RESIDUE_FILL`` and holds
+    ``CADENCE`` and ``--require-residue``; the C5 row holds ``RESIDUE_FINAL`` before
+    ``FACTS_FILL --cutoff C5`` (MEU-1041, the reflection loop v3 steps of the C rows).
+16.``session-grouping.md`` names ``needs`` (as `` `needs` `` or ``needs:``) and the
     items ``os:windows``, ``os:linux``, ``os:macos`` and ``display``; it names the kinds
     ``needs-output`` and ``same-function`` and the keys ``source`` and ``artifact``.
 """
@@ -1463,6 +1466,27 @@ def test_f2p_961_create_plan_step4_names_both_formats() -> None:
     missing = [] if re.search(r"\bc5\b", body) else ["c5"]
     missing += [word for word in ("legacy", "path back") if word not in body.lower()]
     assert missing == [], f"Step 4 does not name {missing}"
+
+
+def test_f2p_961_c3_row_names_reflection_steps() -> None:
+    """C_TABLE: the C3 row names ``FACTS_FILL --cutoff C3`` before ``RESIDUE_FILL``."""
+    row = c_row(read_doc(TASK_TEMPLATE), "C3")
+    facts = re.search(r"FACTS_FILL\s+--cutoff\s+C3", row)
+    assert facts is not None, f"the C3 row lacks FACTS_FILL --cutoff C3: {row[:80]!r}"
+    residue = row.find("RESIDUE_FILL")
+    assert residue > facts.start(), (
+        "RESIDUE_FILL does not follow FACTS_FILL --cutoff C3"
+    )
+    assert "CADENCE" in row and "--require-residue" in row, row
+
+
+def test_f2p_961_c5_row_names_residue_final_then_facts_fill() -> None:
+    """C_TABLE: the C5 row names ``RESIDUE_FINAL`` then ``FACTS_FILL --cutoff C5``."""
+    row = c_row(read_doc(TASK_TEMPLATE), "C5")
+    final = row.find("RESIDUE_FINAL")
+    facts = re.search(r"FACTS_FILL\s+--cutoff\s+C5", row)
+    assert final >= 0 and facts is not None, f"the C5 row lacks the steps: {row[:80]!r}"
+    assert final < facts.start(), "FACTS_FILL --cutoff C5 does not follow RESIDUE_FINAL"
 
 
 def test_f2p_961_c4_c5_rows_name_land_commands() -> None:

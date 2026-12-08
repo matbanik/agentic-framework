@@ -122,7 +122,7 @@ The five closeout rows of the `c5` format (`TASK-TEMPLATE.md`) follow the same s
 
 #### Scratch clone (the default route)
 
-The scratch clone is the default route for every session. It replaces the lane start `executor_worktree.py create <slug> --lane-plan <plan dir>`, and no new lane worktree is made. Run `python tools/executor_worktree.py clone <slug>` from the main tree before the first MEU row (the `CL` row). It prints `clone_ready <path> parent=<sha>`. The clone is a shared clone at the current `main`, with a detached `HEAD`, no branch and its own runtime from `.agent/credits/worktree.json`. Edit the files and run the targeted checks only in the clone. After the targeted checks pass, the `AP` row applies the clone diff to the main tree. The full gate of `H1-2` runs on a gate candidate, never in the clone. Run `executor_worktree.py gate-candidate <slug> --packet <batch>` from the main tree. It builds the batch on the current `main` in the candidate folder `{{PROJECT_ROOT}}-wt/.gate-candidates/<slug>`. Run the full phase gate in that candidate folder, once per final candidate; the gate's `gate.json` records the `candidate` keys of the marker `.git/gate-candidate.json`. The review runs on the main tree. The work lands through a `tools/commit_batch.py` packet built against the clone's recorded parent. Run `tools/commit_batch.py` with `--gated <run dir>`, the folder of the candidate's gate run (`--check-gated <run dir> --packet <file>` runs the same check and writes nothing). When the work is in `main`, run `executor_worktree.py remove <clone>` from the main tree. It refuses `worktree_bad:unlanded` while a changed path is not in `main`, unless you give `--discard`. If `tools/commit_batch.py` refuses `parent_moved`, `main` moved after you made the clone: rebuild the clone on the new parent, apply the diff again, and run the targeted checks again before the next packet. On `parent_moved` or `gate_mismatch:parent`, rebuild the clone and the candidate, then gate the candidate again. Do the same when `main` or the candidate changes after a gate.
+The scratch clone is the default route for every session. It replaces the lane start `executor_worktree.py create <slug> --lane-plan <plan dir>`, and no new lane worktree is made. Run `python tools/executor_worktree.py clone <slug>` from the main tree before the first MEU row (the `CL` row). It prints `clone_ready <path> parent=<sha>`. The clone is a shared clone at the current `main`, with a detached `HEAD`, no branch and its own runtime from `.agent/credits/worktree.json`. Edit the files and run the targeted checks only in the clone. After the targeted checks pass, the `AP` row applies the clone diff to the main tree. The full gate of `H1-2` runs once, after the review approves, on a gate candidate, never in the clone. In the `c5` format, row C4 runs this gate. Run `executor_worktree.py gate-candidate <slug> --packet <batch>` from the main tree. It builds the batch on the current `main` in the candidate folder `{{PROJECT_ROOT}}-wt/.gate-candidates/<slug>`. Run the full phase gate in that candidate folder, once per final candidate; the gate's `gate.json` records the `candidate` keys of the marker `.git/gate-candidate.json`. The review runs on the main tree. The work lands through a `tools/commit_batch.py` packet built against the clone's recorded parent. Run `tools/commit_batch.py` with `--gated <run dir>`, the folder of the candidate's gate run (`--check-gated <run dir> --packet <file>` runs the same check and writes nothing). When the work is in `main`, run `executor_worktree.py remove <clone>` from the main tree (H2-3c, or C5 in the `c5` format). It refuses `worktree_bad:unlanded` while a changed path is not in `main`, unless you give `--discard`. If `tools/commit_batch.py` refuses `parent_moved`, `main` moved after you made the clone: rebuild the clone on the new parent, apply the diff again, and run the targeted checks again before the next packet. On `parent_moved` or `gate_mismatch:parent`, rebuild the clone and the candidate, then gate the candidate again. Do the same when `main` or the candidate changes after a gate.
 
 #### Lanes (tasks with a `## Lane Ownership` section)
 
@@ -226,9 +226,11 @@ When every machine rung is rate-limited or unavailable, this loop does not fall 
 — `begin` sets the loop's limits from `.agent/review-limits.json` (the ledger's constants when it is absent), then the plan's `review_limits` block, read from `--ac-file` (a `basis: loosened` block only after `tools/run_parameters.py limits-check` verifies the human typed it), and prints their source; `--round-budget` and `--token-budget N|off` only tighten. The goal sentence must also appear verbatim in every review prompt (the wrapper's `evaluate --payload` refuses a prompt that omits it, before inference), and the reviewer writes its rolling review file under `{{RECEIPTS_DIR}}/dispatch/<label>/`, which you copy into `handoffs/` after the dispatch (a repository write during a review dispatch is a conduct violation).
 
 **Correction Loop (pause-and-`continue` protocol, 2026-09-21):**
-- If `changes_required`: read findings, apply code/test corrections, re-run quality gates, re-dispatch
+- If `changes_required`: read findings, apply code/test corrections, run the D6 targeted checks on the touched files, re-dispatch
   with the same `--LoopId` — the ledger numbers the rounds; nothing to refresh or abort.
-- If `approved`: **continue immediately to Step 5 in the same turn** — the 4c→5 boundary is NOT a stop point
+- **Correction-round tiers:** Inside the review rounds, run the D6 static and targeted checks only. No full gate runs before approval. After approval, one fresh full gate runs once (H1-2) on the approved state, then its check (H1-2a).
+- A reused result is never the post-approval full-gate receipt: H1-2 never reuses a result.
+- If `approved`: run the plan's own check rows, then H1-2 and H1-2a once, then **continue immediately to Step 5 in the same turn** — the 4c→5 boundary is NOT a stop point
 - **If the wrapper exits 9 (the ledger refused the round)**: a stop fired — round budget
   (the loop's, set at `begin` from the plan's `review_limits` block or `.agent/review-limits.json`;
   `ROUND_BUDGETS` in `review_ledger.py` holds the shipped defaults, execution default 6), token
@@ -565,10 +567,10 @@ not lost, and no one resumes it without a human.
 
 ## Final validation and evidence binding
 
-At H1, complete input-changing updates, run the D6 static/targeted ladder and one fresh
-full gate on the final review state, then promote evidence.v1 observations into the
-handoff. Existing fresh full evidence avoids a redundant run only when independently
-verified complete input identity is unchanged. Corrections changing those inputs require
-fresh full validation before re-review. Partial, cached and snapshot-only results do not
-count. Completion-preflight checks full evidence, all artifacts and independent approval;
+At H1, complete input-changing updates, run the D6 static/targeted ladder, then promote
+evidence.v1 observations into the handoff. Inside the review rounds, corrections changing
+those inputs rerun the affected targeted checks before re-review. After approval, one
+fresh full gate runs once (H1-2) on the approved state. Existing fresh full evidence avoids
+a redundant run only when independently verified complete input identity is unchanged.
+Partial, cached and snapshot-only results do not count. Completion-preflight checks full evidence, all artifacts and independent approval;
 the four outcomes are done, review cap, reviewer unavailable and human decision.

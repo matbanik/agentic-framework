@@ -24,6 +24,12 @@ cannot select the gated plan. A plan opts in explicitly:
   ``reviewer-unavailable``, ``human-gate`` or ``handback`` records one of the
   four sanctioned stops (AGENTS.md §Execution Contract) in the durable file and
   lets the turn end; the reason is echoed to stderr.
+- ``stop_gate: "released:worker-end"`` (AC-960.4b) is the stop of a worker that
+  hands a ``c5`` plan back to the orchestrator: it lets the turn end only when the
+  plan uses the C rows, ``C1`` to ``C3`` are ``[x]`` and the plan's
+  ``-implementation-critical-review.md`` passes the preflight's ``check_review``
+  (``_worker_end_verdict``); else the stop is refused. It reads the task and the
+  review file only, and it never grants ``exec_start``.
 - Any other value is treated as unarmed and a one-line warning goes to stderr.
 
 Session ownership (concurrent sessions share one working tree)
@@ -123,9 +129,14 @@ _OPEN_MARKERS = {"[ ]", "[/]"}
 
 # The sanctioned stops a plan may record in ``stop_gate: "released:<reason>"``.
 # ``done`` is the DONE stop that a closed-out plan records at closeout.
+# ``worker-end`` (AC-960.4b) is the worker's stop after C3 on a ``c5`` plan; it is
+# honored only under ``_worker_end_verdict``.
+WORKER_END = "worker-end"
 RELEASE_REASONS = frozenset(
-    {"round-cap", "reviewer-unavailable", "human-gate", "handback", "done"}
+    {"round-cap", "reviewer-unavailable", "human-gate", "handback", "done", WORKER_END}
 )
+# The C rows a worker finishes before ``worker-end``: C1 to C3 of ``C_ROW_IDS``.
+WORKER_END_ROW_COUNT = 3
 _ARMED = "armed"
 _RELEASE_PREFIX = "released:"
 
@@ -483,6 +494,69 @@ def _format_verdict(text: str, rel: str, released: str | None) -> Verdict | None
     )
 
 
+def _worker_end_verdict(
+    text: str, rel: str, plan: str, repo_root: Path, grant_plan: str | None
+) -> Verdict | None:
+    """The ``worker-end`` rules (AC-960.4b), or None when they accept the release.
+
+    ``released:worker-end`` is accepted only for a ``c5`` task whose rows ``C1`` to
+    ``C3`` are each ``[x]`` and whose ``<plan>-implementation-critical-review.md`` passes
+    the preflight's ``check_review`` (the file, its markers and a last verdict of
+    ``approved``). A legacy task, an open or absent ``C1`` to ``C3`` row, no review file
+    and a review that is not approved are refused (``worker_end_refused``); a row format
+    that cannot be read fails closed. The rules read the task text and the review file.
+    ``grant_plan`` is the plan of a grant verdict, or None on the legacy selection.
+    """
+    try:
+        preflight = _load_preflight()
+        mixed_error: type[Exception] = preflight.CloseoutFormatError
+    except Exception as exc:
+        return _format_error_verdict(text, rel, exc)
+    reasons: list[str] = []
+    try:
+        row_format = str(preflight.closeout_format(preflight.task_row_ids(text)))
+    except mixed_error as exc:
+        row_format = str(exc)
+    except Exception as exc:
+        return _format_error_verdict(text, rel, exc)
+    if row_format != preflight.FORMAT_C5:
+        reasons.append(f"the task does not use the C rows ({row_format})")
+    else:
+        try:
+            worker_rows = [str(row) for row in preflight.C_ROW_IDS][
+                :WORKER_END_ROW_COUNT
+            ]
+            review = (
+                repo_root
+                / preflight.HANDOFFS_DIR
+                / f"{plan}{preflight.EXECUTION_REVIEW_SUFFIX}"
+            )
+            fault = preflight.check_review(review)
+        except Exception as exc:
+            return _format_error_verdict(text, rel, exc)
+        for row in worker_rows:
+            markers = _row_markers(text, row)
+            if not markers or not all(m in ("[x]", "[X]") for m in markers):
+                reasons.append(f"{row} is {', '.join(markers) or 'absent'}")
+        if fault is not None:
+            reasons.append(f"the execution review fails: {fault}")
+    if not reasons:
+        return None
+    return (
+        False,
+        f'stop_gate "released:{WORKER_END}" is refused for {rel}: '
+        + "; ".join(reasons)
+        + ". A worker ends with worker-end only on a C-row plan with C1 to C3 [x] and "
+        "an approved execution review; finish them, or record another sanctioned stop "
+        'with stop_gate: "released:<reason>".',
+        "worker_end_refused",
+        len(count_open_rows(text)),
+        rel,
+        None,
+        grant_plan,
+    )
+
+
 def plan_done(repo_root: Path, plan: str) -> tuple[bool, list[str]]:
     """The DONE predicate (``run_parameters status --plan``): ``(done, reasons)``; never raises.
 
@@ -738,6 +812,10 @@ def _evaluate_grant(task_file: Path, text: str, plan: str, repo_root: Path) -> V
     value = frontmatter_stop_gate(text)
     released = release_reason(value)
     rows = _grant_open_rows(text)
+    if released == WORKER_END:
+        refused = _worker_end_verdict(text, rel, plan, repo_root, plan)
+        if refused is not None:
+            return refused
     if frontmatter_status(text) != "in_progress":
         done, reasons = plan_done(repo_root, plan)
         if done:
@@ -874,6 +952,10 @@ def _evaluate(
     open_rows = count_open_rows(text)
     if released == "done" or (released is None and not open_rows):
         refused = _format_verdict(text, rel, released)
+        if refused is not None:
+            return refused
+    if released == WORKER_END:
+        refused = _worker_end_verdict(text, rel, active.parent.name, repo_root, None)
         if refused is not None:
             return refused
     if released is not None:

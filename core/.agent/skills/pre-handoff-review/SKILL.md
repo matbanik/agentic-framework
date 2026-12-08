@@ -175,10 +175,12 @@ rg -n "\*\*{.*\*\*" <touched-service-files>
 > This step MUST be executed LAST, after ALL other steps (including fix generalization, cross-doc sweeps, and error mapping changes). Running it earlier creates the staleness it aims to prevent.
 
 Run the registered static and targeted checks after affected fixes. After all input-changing
-work, establish one fresh D6 full gate on the final review state; do not repeat an already
-fresh matching full run solely to regenerate a summary. Compare code/tests/configuration,
-environment and external-input identity independently. Missing identity or changed inputs
-requires a fresh full run. Partial/cached/snapshot-only runs cannot satisfy the final gate.
+work, run the targeted checks once more on the handoff state; inside the review rounds they
+are the review input. After approval, one fresh D6 full gate runs once (H1-2) on the approved
+state; do not repeat an already fresh matching full run solely to regenerate a summary.
+Compare code/tests/configuration, environment and external-input identity independently.
+Missing identity or changed inputs requires a fresh run. Partial/cached/snapshot-only runs
+cannot satisfy the post-approval gate.
 
 Paste exact command/procedure, scope, exit/result, tested_state and decisive output as
 evidence.v1 in the handoff. Validate full evidence with tools/durable_evidence.py using

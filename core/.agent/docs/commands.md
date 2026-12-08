@@ -130,6 +130,7 @@ uv run python tools/replay_reconcile.py record --request <file> --clone <reconci
 uv run python tools/validate_closeout_artifacts.py --stage <stage> ... --ledger-db <store>  # MEU-930: the reflection_decisions check of the stage compares each Decision Log entry that has a `ledger_id` with its record in the run store (question, options, chosen, stage, human_message_reference); it fails with `ledger_missing:<id>`, `ledger_differs:<id>:<field>`, `ledger_db_missing` (no option) or `ledger_db_unreadable:<reason>` (no `orch_store` tool in the tree, or a store that cannot be read); the stage exits 1 and prints the JSON
 
 # CLI dispatch: resume and fork (.agent/skills/cli-dispatch/SKILL.md §Resume and Fork)
+pwsh -NoProfile -File tools/Invoke-CodexDispatch.ps1 -WorkingDirectory <worktree> ...  # Reviewer runs inside the executor worktree: accepted when it is the -RepoRoot (default {{PROJECT_ROOT}}) or one of its git worktrees, or a marker-checked scratch clone or gate candidate under <RepoRoot>-wt; -ValidateOnly checks the arguments and prints dispatch_args_ok without launching Codex
 pwsh -NoProfile -File tools/Invoke-CodexDispatch.ps1 -ModelClass <non-review class> -NonReviewDispatch -ResumeDispatchId <id> | -ForkDispatchId <id> -DispatchId <new> ...  # Continue (resume) or branch (fork) the Codex session recorded in <OutputDir>/<id>/status.json session_id; the switches are exclusive; review classes, -Kind and -LoopId dispatches refuse both (resume_refused_review_class); every refusal is named resume_* on stderr, exit 1, before any launch. POSIX: tools/Invoke-CodexDispatch.sh --ResumeDispatchId|--ForkDispatchId
 pwsh -NoProfile -File tools/Invoke-ClaudeDispatch.ps1 -ModelClass <class> [-ResumeDispatchId <id> | -ForkDispatchId <id>] -ValidateOnly ...  # Headless Claude through the wrapper (registry class for the claude-p harness, --session-id recorded in status.json); -ValidateOnly checks the arguments, paths and continuation source and prints dispatch_args_ok without launching claude; same resume_* refusals as the Codex wrapper
 
@@ -278,8 +279,10 @@ rtk pip list            rtk pnpm install        rtk npm run <script>
 Register each adopter check as static, targeted, full or optional runtime, with argv/manual
 procedure, cwd, scope (including shared fixtures/config), blocking status, expected result,
 native shell and evidence.v1 output. Define input identity for relevant code/tests/config,
-environment and external inputs; disable reuse when that identity is unavailable. One
-fresh full gate precedes final implementation review. Never present targeted output as full.
+environment and external inputs; disable reuse when that identity is unavailable. Inside
+the review rounds, run the static and targeted checks only. After approval, one fresh full
+gate runs once (H1-2); a reused result is never the post-approval full-gate receipt. Never
+present targeted output as full.
 The portable record checker is `python tools/durable_evidence.py <artifact>`; final checking
-adds `--require-full --expected-state <independently-obtained-state>`. Wrap with the native
+adds `--require-full --expected-state <independently-obtained-state>` (the post-approval gate). Wrap with the native
 receipt/exit pattern in output-evidence-policy. This checks records, not a product suite.

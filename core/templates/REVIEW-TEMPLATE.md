@@ -53,9 +53,9 @@ agent: "{reviewer-agent}"
 Paste observed checks as `evidence.v1` JSON blocks using
 `.agent/docs/output-evidence-policy.md` (manual procedure/observer allowed). Preserve
 command, exit/result and decisive output here; a dispatch receipt path is insufficient.
-For execution review, verify the handoff's fresh full-gate state against current D6
-inputs, then run independent targeted probes. Rerun full after relevant state changes
-or when prior evidence cannot be established. Wrapper exit 0 is not reviewer approval.
+For execution review, verify the handoff's pre-review targeted evidence against current D6
+inputs, then run independent targeted probes. Inside the review rounds a missing full gate
+is not a finding; the one full gate runs after approval (H1-2). Wrapper exit 0 is not reviewer approval.
 
 ### Information Retrieval (IR)
 

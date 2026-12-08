@@ -33,7 +33,7 @@ CALLERS = {
     ".agent/workflows/create-plan.md": 1,
     ".agent/workflows/execution-session.md": 1,
     ".agent/workflows/session-meta-review.md": 1,
-    "templates/TASK-TEMPLATE.md": 3,
+    "templates/TASK-TEMPLATE.md": 5,
     "templates/REFLECTION-TEMPLATE.md": 1,
     "templates/REFLECTION-EXAMPLE-v3.md": 1,
 }

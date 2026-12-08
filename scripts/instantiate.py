@@ -243,6 +243,11 @@ RUN_PARAMETERS_WINDOWS_ONLY = (
     "tools/tests/test_run_parameters_final_meu_handoffs.py",
     "tools/tests/test_run_parameters_transcript_lanes.py",
     "tools/tests/test_stop_gate_lanes.py",
+    # These tests import run_parameters_fixtures or test_validate_closeout_stages above.
+    "tools/tests/test_closeout_decision_namespace.py",
+    "tools/tests/test_closeout_packet_before_reserve.py",
+    "tools/tests/test_orch_charter.py",
+    "tools/tests/test_orch_ledger.py",
 )
 #: The skill folder is removed except these children (the probes are portable Python).
 WINDOWS_ONLY_DIR = ".agent/skills/claude-credits"

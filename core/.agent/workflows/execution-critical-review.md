@@ -168,14 +168,15 @@ Use fast, reproducible command checks. Prefer `rg`.
 ### Durable evidence and final-state verification
 
 Read the handoff's pasted evidence.v1 command/procedure, status, scope, tested state and
-decisive output. Verify a fresh passing full gate against independently obtained current
-D6 input identity. Do not rerun an established matching full run just to repeat its summary;
-run independent targeted/adversarial probes that test the claims.
+decisive output. Inside the review rounds, verify the targeted evidence against
+independently obtained current D6 input identity; the full gate is not a review input,
+because the one full gate (H1-2) runs after approval. Run independent targeted/adversarial
+probes that test the claims.
 
 Missing, truncated, contradictory or stale evidence is a finding. Reproduce the affected
-check. When the final full gate is missing or its input identity cannot be established,
-require a fresh full run; a targeted probe cannot repair a missing full-gate claim.
-After input-changing corrections, rerun affected checks and full before approval. Runtime
+check. A missing full gate is not a finding inside the review rounds; a missing or stale
+targeted receipt is. After input-changing corrections, rerun the affected targeted checks
+before approval. Runtime
 or GUI failures need real blocker evidence and a linked follow-up, not automatic waivers.
 
 Paste decisive reviewer observations in the rolling review artifact, including actual
@@ -337,7 +338,7 @@ Common weakness patterns to flag:
 | DR-4 | Verification robustness | Handoff checks would actually catch regressions |
 | DR-5 | Evidence auditability | Commands/diffs are reproducible |
 | DR-6 | Cross-reference integrity | Architectural changes consistent across canonical docs |
-| DR-7 | Evidence freshness | Handoff-claimed counts match reproduced command output |
+| DR-7 | Evidence freshness | Handoff-claimed counts match the targeted receipts and the pre-review MEU-scope gate |
 | DR-8 | Completion vs residual risk | If gaps acknowledged, conclusion must NOT say "all ACs met" |
 
 ### Severity Guidance

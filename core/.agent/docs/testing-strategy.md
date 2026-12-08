@@ -165,11 +165,14 @@ expected outcome, shell, evidence.v1 output and an input-identity procedure.
 
 Run cheap static checks then affected targeted checks. Include shared fixtures, build/test
 configuration and generated inputs in scope. Record later stages as not_run after blocking
-failure. Before final implementation review, run one fresh full gate against the final
-review inputs; preserve exact status/output in the handoff. Partial/cached/snapshot-only
+failure. Inside the review rounds, the correction loop runs the D6 static and targeted checks
+on the touched files only; a missing full gate is not a finding there.
+After approval, one fresh full gate runs once (H1-2) on the approved state; preserve exact
+status/output in the handoff under `post-approval (full)`. Partial/cached/snapshot-only
 results never satisfy full. A changed or unproven state requires rerun. Intermediate reuse
 requires complete matching code/test/config/environment/external-input identity and an
-implemented adapter; no snapshot/lease/reuse mechanism ships by default.
+implemented adapter, and a reused result is never the post-approval receipt: the H1-2 fresh
+full gate never reuses a result. No snapshot/lease/reuse mechanism ships by default.
 
 PROFILE D6 chooses integration selection, coverage policy, timing thresholds and supported
 runtime surfaces. Never import source-product package prefixes or numeric budgets blindly.
@@ -177,8 +180,8 @@ Non-software validation uses actual observer/procedure/outcome evidence. Test fi
 use temp directories, but never set a cleanup root such as pytest --basetemp to the shared
 receipt or durable artifact root.
 
-For a full evidence shape/identity check, use tools/durable_evidence.py with --require-full
-and an independently obtained --expected-state. This cannot prove execution truth or
+For a full evidence shape/identity check of the post-approval gate, use
+tools/durable_evidence.py with --require-full and an independently obtained --expected-state. This cannot prove execution truth or
 calculate the adopter's identity; independent review still validates claims.
 
 ## Testing Requirements

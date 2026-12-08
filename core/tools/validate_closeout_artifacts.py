@@ -761,6 +761,17 @@ def schema_required_fields(text: str, path: str) -> list[str]:
 # ------------------------------------------------------------ decisions log
 
 DECISION_STAGES = ("planning", "plan-review", "execution", "closeout", "triage", "grouping")
+# A decision is the pair (ID, stage). Each stage log belongs to one namespace:
+# inside a namespace an ID has one stage (a second stage is refused); across
+# namespaces one ID with two stages is two decisions (KI
+# CLOSEOUT-DECISION-ID-NAMESPACE-COLLISION, PE2-D7). A plain YAML decision source
+# is read as a plan log.
+DECISION_NAMESPACES: dict[str, str] = {
+    "plan": "run",
+    "handoff": "run",
+    "issue": "issue",
+    "grouping": "grouping",
+}
 # A session grouping's §8 table has these columns (the stage is always `grouping`) and
 # may still be undecided, so `open` is a third resolution there.
 GROUPING_DECISION_HEADERS = [
@@ -1575,8 +1586,8 @@ def grouping_decisions(text: str, name: str) -> list[tuple[str, str | None]]:
     return entries
 
 
-def decision_sources(paths: list[str], issue: str | None) -> dict[str, tuple[str, str]]:
-    """Every decision recorded in a stage log: ``id -> (stage, source)``.
+def decision_sources(paths: list[str], issue: str | None) -> dict[str, list[str]]:
+    """Every decision recorded in a stage log: ``id -> sorted list of its stages``.
 
     A markdown source is classified by its structure (HDP-23, HDP-25): a
     ``## 8. Open Decisions`` heading outside every fence and comment, or being the
@@ -1596,8 +1607,13 @@ def decision_sources(paths: list[str], issue: str | None) -> dict[str, tuple[str
     sources, or the grouping's decisions would be read from nothing
     (HDP-18, HDP-21) -- and a quoted §8 example in the plan never lifts that
     obligation (HDP-25).
+    A decision is the pair of its ID and its stage (``DECISION_NAMESPACES``):
+    inside one namespace (the plan and the handoffs, the issue, the grouping) an
+    ID with two stages is refused; across namespaces it is two decisions, and the
+    result maps the ID to the sorted list of its stages (PE2-D7).
     """
-    expected: dict[str, tuple[str, str]] = {}
+    # (namespace, ID) -> (stage, source): one stage for each ID inside a namespace.
+    expected: dict[tuple[str, str], tuple[str, str]] = {}
     texts = [(path, read_text(path, "decision source")) for path in paths]
     declared: list[tuple[str, str]] = []
     for path, text in texts:
@@ -1629,38 +1645,42 @@ def decision_sources(paths: list[str], issue: str | None) -> dict[str, tuple[str
                         f"decision source {name} is a known-issues file; pass "
                         f"--decision-issue ID to say whose enrichment.decision_log to read."
                     )
-                default_stage, label = "triage", f"issue {issue}"
+                kind, default_stage, label = "issue", "triage", f"issue {issue}"
                 entries = issue_decision_log(text, name, issue)
                 issue_read = True
             else:
-                default_stage, label = "planning", name
+                kind, default_stage, label = "plan", "planning", name
                 decision_log_keys(text, f"decision source {name}")
                 entries = decision_entries(yaml_sequence(text, "decision_log", name, root=True), name)
         elif kinds[path] == "grouping":
-            default_stage, label = "grouping", f"grouping {name} §8"
+            kind, default_stage, label = "grouping", "grouping", f"grouping {name} §8"
             entries = grouping_decisions(text, name)
         elif kinds[path] == "handoff":
-            default_stage, label = "execution", name
+            kind, default_stage, label = "handoff", "execution", name
             entries = handoff_decisions(text, name)
         else:
-            default_stage, label = "planning", name
+            kind, default_stage, label = "plan", "planning", name
             entries = fenced_decision_logs(text, name)
+        namespace = DECISION_NAMESPACES[kind]
         for decision_id, stage in entries:
             stage = stage or default_stage
-            previous = expected.get(decision_id)
+            previous = expected.get((namespace, decision_id))
             if previous and previous[0] != stage:
                 raise Refuse(
                     f"decision {decision_id} is recorded as {stage!r} in {label} but "
                     f"{previous[0]!r} in {previous[1]}; one decision has one stage."
                 )
-            expected.setdefault(decision_id, (stage, label))
+            expected.setdefault((namespace, decision_id), (stage, label))
     if issue and not issue_read:
         raise Refuse(
             f"--decision-issue {issue} was given but no --decision-source is a known-issues "
             f"file with a root-level issues: sequence, so its enrichment.decision_log was "
             f"not read (HDP-17)."
         )
-    return expected
+    stages: dict[str, set[str]] = {}
+    for (_, decision_id), (stage, _) in expected.items():
+        stages.setdefault(decision_id, set()).add(stage)
+    return {decision_id: sorted(found) for decision_id, found in stages.items()}
 
 
 def markdown_source_kind(path: str, text: str, declared: list[tuple[str, str]]) -> str:
@@ -1789,12 +1809,13 @@ def check_decisions_log(sources: list[str], issue: str | None) -> str:
     human-decision-protocol.md §6: each decision has one record, in the log of the
     stage that made it (the plan, a handoff, a grouping's §8 or an issue's
     enrichment). The reflection's ``### Decisions Log`` is a short list with links,
-    so it is not compared with the stage logs. Two logs that give one decision two
-    stages are refused, and so is an entry with a blank or non-text ``question``,
+    so it is not compared with the stage logs. A decision is the pair of its ID and
+    its stage: two logs of one namespace that give one ID two stages are refused, and so is an entry with a blank or non-text ``question``,
     ``chosen`` or ``reasoning`` or a ``chosen`` that is still pending.
     """
     expected = decision_sources(sources, issue)
-    return f"{len(expected)} stage-log decision(s) read, each stated in full"
+    count = sum(len(stages) for stages in expected.values())
+    return f"{count} stage-log decision(s) read, each stated in full"
 
 
 # The Decision Log keys that must agree with the linked record of the decision ledger, and
@@ -3740,8 +3761,43 @@ def _stage_commit_manifest(run: _StageRun) -> str | None:
             tree = target.read_bytes()
         except OSError as exc:
             raise Refuse(f"commit manifest: the tree file {rel} is unreadable: {exc}") from exc
+        if data != tree and _is_plan_task(run, target):
+            _refuse_packet_before_reserve(run, rel, data, tree)
         _require(data == tree, f"commit manifest: the blob of {rel} differs from the tree file")
     return None
+
+
+def _is_plan_task(run: _StageRun, target: Path) -> bool:
+    """Whether ``target`` (a manifest entry under the repository) is the plan's task.md."""
+    try:
+        return target.resolve() == Path(run.args.task).resolve()
+    except OSError:
+        return False
+
+
+def _refuse_packet_before_reserve(run: _StageRun, rel: str, data: bytes, tree: bytes) -> None:
+    """Refuse a task.md blob that was built before a reserve raised its store_seq.
+
+    KI FINALIZE-RESERVE-AFTER-PACKET-STORE-SEQ (PE2-D3): ``reserve`` writes the
+    plan's ``store_seq`` into task.md, so a packet built before it holds the old
+    value. ``run.inspect()`` is ``plan_report``, whose ``consumed`` map is keyed by
+    act (no plan level). Returns when the cause is not this one, so the caller keeps
+    its generic message.
+    """
+    consumed = run.inspect().get("consumed", {})
+    found = _rp().packet_before_reserve(data, tree, consumed)
+    if found is None:
+        return
+    reserves = "; ".join(
+        f"reserve {item['act']} (op {item['op_id']}, seq {item['seq']})"
+        for item in found["reservations"]
+    )
+    raise Refuse(
+        f"commit manifest: packet_before_reserve: the packet's {rel} holds "
+        f"store_seq {found['packet_seq']}, the tree holds {found['tree_seq']}; "
+        f"{reserves} ran after the packet was built. Build the packet again after "
+        "the reserve (TASK-TEMPLATE.md H2-6)."
+    )
 
 
 def _stage_stop_gate(run: _StageRun) -> str | None:

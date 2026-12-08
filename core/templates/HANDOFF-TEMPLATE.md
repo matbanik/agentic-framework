@@ -58,8 +58,9 @@ predecessor: "{previous-handoff-filename or none}"
 For each observation, include an `evidence.v1` JSON block from
 `.agent/docs/output-evidence-policy.md` with command/procedure, cwd, scope, phase,
 exit/result, tested_state and decisive pasted output. The table is a readable index,
-not a substitute. Scratch paths appear only in commands. For final implementation
-review include fresh full evidence bound to the independently obtained D6 state.
+not a substitute. Scratch paths appear only in commands. Pre-review evidence is the D6
+static and targeted checks (MEU scope). The one full gate runs after approval (H1-2); its
+evidence, bound to the independently obtained D6 state, goes under `post-approval (full)`.
 
 | Command | Exit Code | Key Output |
 |---------|-----------|------------|
@@ -67,11 +68,21 @@ review include fresh full evidence bound to the independently obtained D6 state.
 
 ### Quality Gate Results
 
+`pre-review (MEU scope)` (H1-1):
+
 ```
 pyright: X errors, Y warnings
 ruff: X violations
 pytest: X passed, Y failed
 anti-placeholder: 0 matches
+```
+
+`post-approval (full)` (H1-2, the one full gate after the review approves):
+
+```
+scope: full
+<check>: pass | fail (counts)
+input identity: <D6 input identity>
 ```
 
 ---
@@ -122,7 +133,8 @@ _Left blank for reviewer agent. Reviewer fills this section during `/validation-
 1. Read Scope + AC table
 2. Verify each AC against Evidence section (file:line, not memory)
 3. Independently probe the claimed behavior and compare decisive output
-4. Verify the full gate is fresh and matches current D6 inputs; rerun if changed or unproven
+4. Run the targeted and MEU-scope commands independently. The full gate runs after approval.
+   After H1-2, verify that the `post-approval (full)` gate matches the approved D6 state.
 5. Record findings below
 
 ### Findings
