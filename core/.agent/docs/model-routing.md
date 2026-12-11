@@ -76,6 +76,7 @@ session and a Codex CLI dispatch without either snapshot being written down here
 
 Every snapshot the classes above resolve to is recorded once, in the adopter's
 registry catalog, together with its vendor, price band, effort ceiling, and caveats.
+An engine routing table, when the adopter keeps one, names classes and efforts only; the registry stays the only binding of a class to a model.
 
 ---
 
