@@ -59,7 +59,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 if __package__ == "tools":
@@ -379,6 +379,19 @@ def write_baseline(root: Path) -> dict[str, int]:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(counts, indent=2) + "\n", encoding="utf-8", newline="\n")
     return counts
+
+
+def canonical_baseline_bytes(counts: Mapping[str, int]) -> bytes:
+    """Return the canonical baseline bytes: sorted keys, ``indent=2``, LF, final newline.
+
+    This is the form ``write_baseline`` writes.
+
+    Raises:
+        TypeError: ``counts`` is not a mapping.
+    """
+    if not isinstance(counts, Mapping):
+        raise TypeError("counts must be a mapping of paths to counts")
+    return (json.dumps(dict(sorted(counts.items())), indent=2) + "\n").encode("utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:

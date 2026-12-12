@@ -180,6 +180,27 @@ uv run python tools/aggregate_reflections.py --cadence --input docs/execution/re
 ```
 
 
+### Plan check and delivery rehearsal (exact evidence)
+
+The plan check of `create-plan.md` Step 4, the packet builds of a scratch clone and the delivery
+rehearsal of a plan, exec or finalize packet. `plan_precheck.py` prints one `precheck_find:` line
+for each finding, then `precheck_ok` or `precheck_findings n=<n>` (advisory; `--strict` exits 1
+on a finding).
+`plan_packet.py` writes into `--receipts` only and prints `packet_ok <file> sha256=<hex>` for each
+file that it writes, or `packet_bad:<why>`. `delivery_rehearsal.py` ends with
+`rehearse_ok packets=<n>` or `rehearse_fail:<n>:<why>`. The receipt is the evidence. These lines
+are receipt forms in the PowerShell pattern of `output-evidence-policy.md`; they are exact
+evidence, so when RTK is installed, put `rtk proxy` before each one.
+
+```powershell
+uv run python tools/plan_precheck.py check --plan docs/execution/plans/<plan> --base HEAD --repo . *> {{RECEIPTS_DIR}}/<plan>/plan-precheck.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/<plan>/plan-precheck.txt; exit $code
+uv run python tools/delivery_rehearsal.py run --receipts {{RECEIPTS_DIR}}/<plan>/rehearsal --phase plan {{RECEIPTS_DIR}}/<plan>/pc-packet-single.json *> {{RECEIPTS_DIR}}/<plan>/rehearsal.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/<plan>/rehearsal.txt; exit $code
+uv run python tools/plan_packet.py pc --clone <clone> --plan <plan> --receipts {{RECEIPTS_DIR}}/<plan> --message-file <message-file> --draft *> {{RECEIPTS_DIR}}/<plan>/pc-packet-build.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/<plan>/pc-packet-build.txt; exit $code
+uv run python tools/plan_packet.py one --clone <clone> --plan <plan> --receipts {{RECEIPTS_DIR}}/<plan> --paths-from <paths-file> --message-file <message-file> --out <name> --onto <rev> *> {{RECEIPTS_DIR}}/<plan>/<name>-build.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/<plan>/<name>-build.txt; exit $code
+uv run python tools/plan_packet.py wrap --receipts {{RECEIPTS_DIR}}/<plan> --out <batch> {{RECEIPTS_DIR}}/<plan>/<packet-1>.json {{RECEIPTS_DIR}}/<plan>/<packet-2>.json *> {{RECEIPTS_DIR}}/<plan>/<batch>-build.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/<plan>/<batch>-build.txt; exit $code
+```
+
+
 ## Skills
 
 | Skill | Path | Purpose |

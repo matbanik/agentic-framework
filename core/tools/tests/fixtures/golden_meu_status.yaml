@@ -1,0 +1,281 @@
+# yaml-language-server: $schema=../../../tools/meu_status/meu-status.schema.json
+# Golden fixture — covers all hard cases from the current four surfaces:
+# - Standard "✅ approved" status
+# - Date-only status ("✅ 2026-04-12")
+# - "✅ complete", "✅ done" variants
+# - Duplicate MEU ID (MEU-238 appears twice with different phase/slug)
+# - 🚫 closed with closed_reason
+# - 🟡 in-progress
+# - ⬜ pending with and without dependencies
+# - Drifted aggregates (summary shows 3/4 but rows show all ✅ — triggers drift report)
+# - Narrative sections
+# - Surface-specific status labels (registry vs build_plan show different text)
+# - Build plan ref with path/anchor/text
+# - Split summary ranges
+
+version: 1
+
+phases:
+  - id: "1"
+    name: "Domain Layer"
+    band: "P0"
+    sources:
+      - "build-plan/01-domain-layer.md"
+    execution_plans:
+      - "2026-03-06-calculator-implementation"
+    last_updated: "2026-03-07"
+    note: null
+
+  - id: "8c"
+    name: "Options Chain GUI Hardening"
+    band: "P2"
+    sources:
+      - "build-plan/08c-options-chain-gui-hardening.md"
+    execution_plans: []
+    last_updated: "2026-06-16"
+    note: null
+
+  - id: "9"
+    name: "Scheduling & Pipeline Engine"
+    band: "P2.5"
+    sources:
+      - "build-plan/09-scheduling.md"
+    execution_plans: []
+    last_updated: "2026-04-30"
+    note: "P0 complete, P2.1 ✅, P2.5c ✅ (10/10)"
+
+  - id: "10"
+    name: "Service Daemon"
+    band: "P2.6"
+    sources:
+      - "build-plan/10-service-daemon.md"
+    execution_plans: []
+    last_updated: null
+    note: null
+
+meus:
+  # Standard approved (Phase 1)
+  - row_key: "MEU-1"
+    id: "MEU-1"
+    slug: "calculator"
+    phase: "1"
+    band: "P0"
+    matrix_item: "1"
+    build_ref:
+      path: "build-plan/01-domain-layer.md"
+      anchor: "§1.3"
+      text: "01 §1.3"
+    description: "PositionSizeCalculator + PositionSizeResult"
+    status: "approved"
+    status_labels:
+      registry: "✅ approved"
+      build_plan: "✅"
+    surface_overrides: null
+    dependencies_raw: ""
+    dependency_parse_status: "none"
+    depends_on: []
+    execution_plan: "2026-03-06-calculator-implementation"
+    updated: "2026-03-07"
+    closed_reason: null
+    note: null
+
+  # Date-only status (Phase 8c) — first of the MEU-238 duplicates
+  - row_key: "MEU-238"
+    id: "MEU-238"
+    slug: "options-edge-liquidity"
+    phase: "8c"
+    band: "P2"
+    matrix_item: "8c.1"
+    build_ref:
+      path: "build-plan/08c-options-chain-gui-hardening.md"
+      anchor: "§MEU-238"
+      text: "08c §MEU-238"
+    description: "Edge case rendering (ADJ/MINI/wide-spread pills, LiquidityBadge)"
+    status: "approved"
+    status_labels:
+      registry: "✅ 2026-06-16"
+      build_plan: "✅"
+    surface_overrides: null
+    dependencies_raw: "Depends on: MEU-235"
+    dependency_parse_status: "parsed"
+    depends_on:
+      - "MEU-235"
+    execution_plan: null
+    updated: "2026-06-16"
+    closed_reason: null
+    note: null
+
+  # Duplicate MEU-238 from meu-registry.md (different slug/phase listing context)
+  - row_key: "MEU-238-edge-liquidity"
+    id: "MEU-238"
+    slug: "edge-liquidity"
+    phase: "8c"
+    band: "P2"
+    matrix_item: "30.24"
+    build_ref:
+      path: "build-plan/08c-options-chain-gui-hardening.md"
+      anchor: null
+      text: null
+    description: "Edge Case & Liquidity Rendering: ADJ/MINI pills, liquidity badges"
+    status: "approved"
+    status_labels:
+      registry: "✅ 2026-06-16"
+      build_plan: "✅"
+    surface_overrides: null
+    dependencies_raw: "Depends on: MEU-235"
+    dependency_parse_status: "parsed"
+    depends_on:
+      - "MEU-235"
+    execution_plan: null
+    updated: "2026-06-16"
+    closed_reason: null
+    note: null
+
+  # "✅ complete" status variant
+  - row_key: "MEU-PW3"
+    id: "MEU-PW3"
+    slug: "market-data-schemas"
+    phase: "9"
+    band: "P2.5"
+    matrix_item: "49.6"
+    build_ref: null
+    description: "4 SQLAlchemy models + 3 Pandera schemas"
+    status: "approved"
+    status_labels:
+      registry: "✅ complete"
+      build_plan: null
+    surface_overrides: null
+    dependencies_raw: ""
+    dependency_parse_status: "none"
+    depends_on: []
+    execution_plan: null
+    updated: null
+    closed_reason: null
+    note: null
+
+  # "✅ done" status variant
+  - row_key: "MEU-PH1"
+    id: "MEU-PH1"
+    slug: "stepcontext-safety"
+    phase: "9"
+    band: "P2.5"
+    matrix_item: "49.16"
+    build_ref: null
+    description: "StepContext safe_deepcopy + Secret carrier class"
+    status: "approved"
+    status_labels:
+      registry: "✅ done"
+      build_plan: null
+    surface_overrides: null
+    dependencies_raw: ""
+    dependency_parse_status: "none"
+    depends_on: []
+    execution_plan: null
+    updated: null
+    closed_reason: null
+    note: null
+
+  # 🚫 closed with reason
+  - row_key: "MEU-90c"
+    id: "MEU-90c"
+    slug: "sqlcipher-native-deps"
+    phase: "9"
+    band: "P2.5"
+    matrix_item: "49.2"
+    build_ref: null
+    description: "Resolve sqlcipher3 availability on Windows"
+    status: "closed"
+    status_labels:
+      registry: "🚫 closed — won't fix locally; CI covered by crypto-tests job (ADR-001 A+B, human decision)"
+      build_plan: null
+    surface_overrides: null
+    dependencies_raw: ""
+    dependency_parse_status: "none"
+    depends_on: []
+    execution_plan: null
+    updated: null
+    closed_reason: "ADR-001 A+B, human decision — won't fix locally; CI covered"
+    note: null
+
+  # 🟡 in-progress
+  - row_key: "MEU-PW8"
+    id: "MEU-PW8"
+    slug: "pipeline-e2e-test-harness"
+    phase: "9"
+    band: "P2.5"
+    matrix_item: "49.11"
+    build_ref: null
+    description: "E2E test infrastructure: 7 policy fixtures, 6 mock steps"
+    status: "in_progress"
+    status_labels:
+      registry: "🟡 in-progress"
+      build_plan: null
+    surface_overrides: null
+    dependencies_raw: "Depends PW4–PW7"
+    dependency_parse_status: "ambiguous"
+    depends_on: []
+    execution_plan: null
+    updated: null
+    closed_reason: null
+    note: null
+
+  # ⬜ pending with no deps (unblocked)
+  - row_key: "MEU-91"
+    id: "MEU-91"
+    slug: "service-config-files"
+    phase: "10"
+    band: "P2.6"
+    matrix_item: "49a"
+    build_ref: null
+    description: "Service config (WinSW, launchd, systemd)"
+    status: "pending"
+    status_labels:
+      registry: "⬜ planned"
+      build_plan: null
+    surface_overrides: null
+    dependencies_raw: ""
+    dependency_parse_status: "none"
+    depends_on: []
+    execution_plan: null
+    updated: null
+    closed_reason: null
+    note: null
+
+  # ⬜ pending with parsed deps (blocked — dep not approved)
+  - row_key: "MEU-92"
+    id: "MEU-92"
+    slug: "service-manager"
+    phase: "10"
+    band: "P2.6"
+    matrix_item: "49b"
+    build_ref: null
+    description: "ServiceManager class + IPC bridge"
+    status: "pending"
+    status_labels:
+      registry: "⬜ planned"
+      build_plan: null
+    surface_overrides: null
+    dependencies_raw: "Depends on MEU-91"
+    dependency_parse_status: "parsed"
+    depends_on:
+      - "MEU-91"
+    execution_plan: null
+    updated: null
+    closed_reason: null
+    note: null
+
+summary_bands:
+  - key: "P0"
+    label: "P0 — Phase 1"
+    range: "MEU-1 → MEU-11"
+  - key: "P2"
+    label: "P2 — Options Chain GUI Hardening"
+    range: "MEU-234 → MEU-243"
+  - key: "P2.5"
+    label: "P2.5 — Phase 9"
+    range: "MEU-77 → MEU-90"
+  - key: "P2.6"
+    label: "P2.6 — Phase 10"
+    range: "MEU-91 → MEU-95b"
+
+narrative_sections: []

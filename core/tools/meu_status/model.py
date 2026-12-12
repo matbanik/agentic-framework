@@ -7,6 +7,7 @@ and provides typed access to the data + save-back.
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -201,29 +202,45 @@ def load(path: Path | None = None) -> dict[str, Any]:
     return data
 
 
+#: The first line of the SSOT file: the schema modeline of the YAML language server.
+SSOT_MODELINE = (
+    "# yaml-language-server: $schema=../../tools/meu_status/meu-status.schema.json\n"
+)
+
+
+def canonical_bytes(data: dict[str, Any]) -> bytes:
+    """Return the canonical bytes of the SSOT for ``data``: the bytes ``save`` writes.
+
+    The schema modeline, then the block-style YAML dump (unicode kept, key order kept,
+    width 200), with LF line ends, encoded as UTF-8. ``data`` is not validated here;
+    ``save`` validates before it writes.
+
+    Raises:
+        TypeError: ``data`` is not a dict.
+    """
+    if not isinstance(data, dict):
+        raise TypeError(f"SSOT data must be a dict, got {type(data).__name__}")
+    body = yaml.dump(
+        data,
+        default_flow_style=False,
+        allow_unicode=True,
+        sort_keys=False,
+        width=200,
+    )
+    return (SSOT_MODELINE + body).encode("utf-8")
+
+
 def save(data: dict[str, Any], path: Path | None = None) -> None:
     """Validate and save the SSOT YAML file.
 
-    Re-validates before writing to prevent corruption.
+    Re-validates before writing to prevent corruption. The file holds exactly
+    ``canonical_bytes(data)``.
     """
     validate_strict(data)
 
     ssot_path = path or DEFAULT_SSOT_PATH
     ssot_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with ssot_path.open("w", encoding="utf-8", newline="\n") as f:
-        # Write schema modeline as first line
-        f.write(
-            "# yaml-language-server: $schema=../../tools/meu_status/meu-status.schema.json\n"
-        )
-        yaml.dump(
-            data,
-            f,
-            default_flow_style=False,
-            allow_unicode=True,
-            sort_keys=False,
-            width=200,
-        )
+    ssot_path.write_bytes(canonical_bytes(data))
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────
@@ -298,3 +315,41 @@ def compute_band_counts(data: dict[str, Any]) -> dict[str, dict[str, int]]:
             counts[band_key]["completed"] += 1
 
     return counts
+
+
+_NUMERIC_ROW_KEY = re.compile(r"MEU-(\d+)")
+
+
+def derive_band_range(data: dict[str, Any], band_key: str) -> str | None:
+    """Derive a summary band's MEU range from its registered members.
+
+    Returns "MEU-{lo} → MEU-{hi}" (numeric order) when every member's row_key
+    fully matches `MEU-\\d+`. Returns None for a band with no member, or with
+    one member whose row_key is missing or not plain numeric (a mixed band
+    such as MEU-95b or MEU-PW13 keeps its stored text).
+    """
+    numbers: list[int] = []
+    for meu in data.get("meus", []):
+        if meu.get("band") != band_key:
+            continue
+        match = _NUMERIC_ROW_KEY.fullmatch(str(meu.get("row_key", "")))
+        if match is None:
+            return None
+        numbers.append(int(match.group(1)))
+    if not numbers:
+        return None
+    return f"MEU-{min(numbers)} → MEU-{max(numbers)}"
+
+
+def refresh_band_ranges(data: dict[str, Any]) -> list[str]:
+    """Rewrite each stale all-numeric `summary_bands[].range` in place.
+
+    Returns the keys of the changed bands, in `summary_bands` order.
+    """
+    changed: list[str] = []
+    for band in data.get("summary_bands", []):
+        derived = derive_band_range(data, band["key"])
+        if derived is not None and derived != band["range"]:
+            band["range"] = derived
+            changed.append(band["key"])
+    return changed

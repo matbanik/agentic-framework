@@ -326,6 +326,9 @@ The plan must include:
 - **A `## Lane Ownership` section in `task.md`, by default for every plan** (`TASK-TEMPLATE.md` v2.7): every plan has it, because its `owns` list bounds the paths that the `AP` row writes to the main tree. The executing session starts with `executor_worktree.py clone <slug>` (the `CL` row, `execution-session.md` §4, Scratch clone). A lane in flight keeps its `lanes.py claim` and `lanes.py beat` steps (`execution-session.md` §4, Lanes).
 - **The ownership check blocks Step 5.** After you write `task.md`, run `rtk proxy uv run python tools/lanes.py ownership-check --task <task.md> *> {{RECEIPTS_DIR}}/ownership-check.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/ownership-check.txt; exit $code`. It must print `ownership_ok`. An `ownership_bad:<reason>` line blocks the Step 5 review dispatch: fix the section, then run the check again.
 - **The runner-path check blocks Step 5.** After you write `task.md`, run `rtk proxy uv run python tools/plan_runner_paths.py --receipts-root {{RECEIPTS_DIR}} --plan-dir docs/execution/plans/<slug> *> {{RECEIPTS_DIR}}/runner-paths.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/runner-paths.txt; exit $code`. It must print `runner_paths_ok`. A `runner_foreign:<file>:<line>:<path>` line names a runner in the receipts folder of another plan. Move the runner into this plan's `artifacts/` folder or call `tools/RowHelpers.psm1`, then run the check again.
+- Run the plan check: `tools/plan_precheck.py check --plan docs/execution/plans/<slug> --base HEAD --repo .` (the receipt form is in `.agent/docs/commands.md` §Plan check and delivery rehearsal). It is advisory: fix each finding or state in the plan why it stays, before the review dispatch.
+- Rehearse the plan packet before the review snapshot: build it with `tools/plan_packet.py pc --clone <clone> --plan <slug> --receipts <dir> --message-file <file> --draft` and run `tools/delivery_rehearsal.py run --receipts <dir>/rehearsal --phase plan <dir>/pc-packet-single.json` on it; fix each hook, formatter, model-slug or secret failure before the dispatch.
+- The plan's `C1` row builds the draft exec batch with `tools/plan_packet.py` and rehearses it with `tools/delivery_rehearsal.py run --receipts <dir>/rehearsal --phase exec <batch>` before the `C2` dispatch.
 - A **Handoff Set** that names one canonical path per product MEU:
   `.agent/context/handoffs/{YYYY-MM-DD}-{project-slug}-{MEU-ID}-handoff.md`.
   A non-product plan with `meus: []` instead names exactly one project handoff:
@@ -437,6 +440,7 @@ Get-Content .agent/context/handoffs/{plan-folder-name}-plan-critical-review.md *
    round's own fix introduced, and the census is what makes the corrector, not the next
    reviewer round, catch those.
 4. Re-dispatch with corrections summary in the prompt
+   Before the re-dispatch, run the plan check and the packet rehearsal of Step 4 again on the corrected files.
 5. Continue loop
 
 > [!IMPORTANT]
@@ -527,6 +531,7 @@ step.
    staged from the manifest blobs, never from the working tree, so another lane's hunks in a
    shared file stay in the tree. Pre-commit hooks run; fix a failure, never bypass it. Mark
    `PC` `[x]` when its op is `reconciled`. A failed `PC` blocks the first implementation row.
+   Run `tools/delivery_rehearsal.py run --receipts <dir>/rehearsal --phase plan <dir>/pc-packet-single.json` on the exact `PC` packet bytes before the commit.
 2. **`commit_plan: false`:** mark `PC` `[x] n/a`.
 3. **`exec_after_plan: true` with a verified `exec_start` grant:** reserve `exec_start`, set
    `status: "in_progress"` in both plan files, write the tracker note
