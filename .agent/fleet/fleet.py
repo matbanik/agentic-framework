@@ -8,9 +8,11 @@ docs/execution/plans/2026-11-03-fleet-mvp/implementation-plan.md
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import contextlib
 import fnmatch
+import getpass
 import hashlib
 import hmac
 import http.client
@@ -38,6 +40,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+from xml.etree import ElementTree
+from xml.sax.saxutils import escape as xml_escape
 
 ENVELOPE_VERSION = 1
 MANIFEST_VERSION = 1
@@ -98,6 +102,16 @@ MAX_PENDING = 8
 POLL_S = 5
 OFFLINE_AFTER_S = 30
 HANDLER_TIMEOUT_S = 30
+# Hub supervision. The first four are the human's M-3 values (D-1 restart, D-2 check and alert, D-3 stale db).
+HUB_RESTART_MIN = 5
+HUB_CHECK_MIN = 5
+HUB_FAIL_AFTER = 2
+HUB_DB_STALE_MIN = 15
+HUB_LOG_MAX_BYTES = 5 * 1024 * 1024
+HUB_CHECK_TIMEOUT_S = 10
+HUB_TASKS = ("Fleet hub", "Fleet hub check")
+HUB_TASK_PATH = "\\Fleet\\"
+XML_QUOTES = {"'": "&apos;", '"': "&quot;"}
 REQUEST_TIMEOUT_S = 30
 RETRY_S = 1
 WAIT_POLL_S = 0.5
@@ -1037,9 +1051,19 @@ class HubServer(ThreadingHTTPServer):
         self.ssl_context = ssl_context
         super().__init__(address, HubHandler)
 
+    log_path: Path | None = None
+
     def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], OSError):
-            traceback.print_exc()
+        # A handler traceback goes to the hub log; with no log, to a stderr that exists (pythonw has none).
+        if isinstance(sys.exc_info()[1], OSError):
+            return
+        text = traceback.format_exc()
+        if self.log_path is not None:
+            with contextlib.suppress(OSError):
+                log_line(self.log_path, "hub_handler_error\n" + text)
+            return
+        if sys.stderr is not None:
+            sys.stderr.write(text)
 
 
 class HubHandler(BaseHTTPRequestHandler):
@@ -1134,8 +1158,113 @@ def bootstrap_files() -> dict[str, bytes]:
         raise Refuse(f"no_config:{Path(e.filename).name}") from None
 
 
+class HubStop(BaseException):
+    """A stop signal (SIGTERM, SIGBREAK) raised in the main thread, so serve_forever ends with its name."""
+
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.name = name
+
+
+_LOG_LOCK = threading.Lock()
+
+
+def side_effects_off() -> bool:
+    """True under FLEET_TEST_NO_SIDE_EFFECTS=1: the task and notice seams then refuse (PD-7)."""
+    return os.environ.get("FLEET_TEST_NO_SIDE_EFFECTS") == "1"
+
+
+def rotate_log(path: Path) -> None:
+    """Move the log to <log>.1, the one old copy, replacing an older one."""
+    with contextlib.suppress(FileNotFoundError):
+        os.replace(path, path.with_name(path.name + ".1"))
+
+
+def log_line(path: Path, line: str) -> None:
+    """Append one line (UTF-8, LF). A log that the line would take past HUB_LOG_MAX_BYTES moves to <log>.1 first."""
+    data = (line.rstrip("\n") + "\n").encode("utf-8")
+    with _LOG_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            size = path.stat().st_size
+        except FileNotFoundError:
+            size = 0
+        if size and size + len(data) > HUB_LOG_MAX_BYTES:
+            rotate_log(path)
+        with open(path, "ab") as f:
+            f.write(data)
+
+
+def lock_hub(hub_dir: Path) -> int:
+    """Take <hub>/hub.lock for the life of the process and return its descriptor (D-16).
+
+    The OS drops the lock when the process ends, a kill included. A held lock refuses hub_already_running.
+    """
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(hub_dir / "hub.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise Refuse("hub_already_running") from None
+    return fd
+
+
+def _raise_stop(signum, frame) -> None:
+    raise HubStop(signal.Signals(signum).name)
+
+
+def install_stop_signals() -> dict:
+    """SIGTERM, and SIGBREAK on Windows, stop the hub through HubStop. Returns the old handlers."""
+    old = {}
+    for name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            old[sig] = signal.signal(sig, _raise_stop)
+        except (ValueError, OSError):
+            continue
+    return old
+
+
+def restore_signals(old: dict) -> None:
+    for sig, handler in old.items():
+        with contextlib.suppress(ValueError, OSError, TypeError):
+            signal.signal(sig, handler)
+
+
+def check_expected_pin(hub_dir: Path, expected: str) -> None:
+    """--expect-pin: a missing hub.crt or another pin refuses before any hub file is written (D-13)."""
+    try:
+        found = certificate_pin(hub_dir / "hub.crt")
+    except (OSError, ValueError):
+        found = None
+    if found != expected:
+        raise Refuse("hub_pin_mismatch")
+
+
 def cmd_hub(args) -> int:
     hub_dir = fleet_home() / "hub"
+    log = Path(args.log) if args.log else hub_dir / "hub.log"
+    lock = lock_hub(hub_dir)
+    try:
+        return run_hub(args, hub_dir, log)
+    finally:
+        os.close(lock)
+
+
+def run_hub(args, hub_dir: Path, log: Path) -> int:
+    """The hub under its lock: the pin guard, the files, the bind, the start line, then serve until a stop."""
+    if args.expect_pin is not None:
+        check_expected_pin(hub_dir, args.expect_pin)
     pin = ensure_hub_files(hub_dir, args.host, args.port)
     files = bootstrap_files()
     state = HubState(
@@ -1147,21 +1276,51 @@ def cmd_hub(args) -> int:
     )
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(hub_dir / "hub.crt", hub_dir / "hub.key")
-    server = HubServer((args.host, args.port), state, ctx)
+    with contextlib.suppress(FileNotFoundError):
+        if log.stat().st_size >= HUB_LOG_MAX_BYTES:
+            rotate_log(log)
+    try:
+        server = HubServer((args.host, args.port), state, ctx)
+    except OSError:
+        log_line(log, "hub_stop reason=bind_fail")
+        raise Refuse("hub_bind_fail") from None
+    server.log_path = log
+    url = f"https://{args.host}:{args.port}"
+    fleet_sha = hashlib.sha256(files["fleet.py"]).hexdigest()
+    # The marker stays after a kill or a power loss, so the next start says prev=unclean (D-17).
+    marker = hub_dir / "hub.running"
+    prev = "unclean" if marker.exists() else "clean"
+    marker.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    log_line(log, f"hub_start at={now_iso()} pid={os.getpid()} url={url} fleet_py={fleet_sha} prev={prev}")
     # The one input a setup agent needs. Saved too, for a hub started in a terminal the agent cannot read.
     pairing = (
-        f"fleet-pairing url=https://{args.host}:{args.port} pin={pin}"
-        f" fleet_py={hashlib.sha256(files['fleet.py']).hexdigest()}"
+        f"fleet-pairing url={url} pin={pin} fleet_py={fleet_sha}"
         f" bootstrap_md={hashlib.sha256(files['bootstrap.md']).hexdigest()}"
     )
     (hub_dir / "pairing.txt").write_text(pairing + "\n", encoding="utf-8")
-    print(pairing, flush=True)
+    if sys.stdout is not None:
+        print(pairing, flush=True)
+    old_signals = install_stop_signals()
+    reason, clean = "interrupt", True
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        reason = "interrupt"
+    except HubStop as e:
+        reason = f"signal:{e.name}"
+    except BaseException as e:
+        reason, clean = f"error:{type(e).__name__}", False
+        with contextlib.suppress(OSError):
+            log_line(log, traceback.format_exc())
+        raise
     finally:
+        restore_signals(old_signals)
         server.server_close()
+        with contextlib.suppress(OSError):
+            log_line(log, f"hub_stop reason={reason}")
+        if clean:
+            with contextlib.suppress(OSError):
+                marker.unlink()
     return 0
 
 
@@ -1222,18 +1381,19 @@ def load_member_client(home: Path | None = None) -> Client:
     return member_client(load_member_config(home))
 
 
-def hub_request(client: Client, method: str, path: str, body=None, raw: bytes | None = None):
-    """Check the pin, then send one request. Returns (status, parsed JSON or bytes)."""
+def hub_request(client: Client, method: str, path: str, body=None, raw: bytes | None = None,
+                timeout: float = REQUEST_TIMEOUT_S):
+    """Check the pin, then send one request within `timeout` seconds. Returns (status, parsed JSON or bytes)."""
     parts = urlsplit(client.url)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     try:
-        sock = socket.create_connection((parts.hostname, parts.port), timeout=REQUEST_TIMEOUT_S)
+        sock = socket.create_connection((parts.hostname, parts.port), timeout=timeout)
         tls = ctx.wrap_socket(sock)
     except (OSError, ssl.SSLError):
         raise Refuse("hub_unreachable") from None
-    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=REQUEST_TIMEOUT_S)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
     conn.sock = tls
     try:
         if hashlib.sha256(tls.getpeercert(True)).hexdigest() != client.pin:
@@ -1535,6 +1695,430 @@ def cmd_wait(args) -> int:
         Path(args.log).write_bytes(api(client, "GET", f"/v1/blobs/{info['status']['log']}"))
     print_json(wait_result(info))
     return code
+
+
+# Hub check and hub tasks
+
+
+def hub_probe(url: str, pin: str, timeout_s: float) -> bytes | None:
+    """One keyless GET /bootstrap/fleet.py, pinned to `pin`, within `timeout_s`. The served bytes, or None."""
+    try:
+        status, body = hub_request(Client(url, pin, None), "GET", "/bootstrap/fleet.py", timeout=timeout_s)
+    except (Refuse, ValueError, TypeError):
+        return None
+    if status != 200 or not isinstance(body, bytes):
+        return None
+    return body
+
+
+def load_hub_json(hub_dir: Path) -> dict:
+    """hub.json as {url, pin, host, port}: url is https://host:port, pin is 64 hex; else no_config:hub.json."""
+    cfg = load_config(hub_dir / "hub.json", ("url", "pin"))
+    url, pin = cfg["url"], cfg["pin"]
+    if not (isinstance(url, str) and isinstance(pin, str) and HEX64_RE.fullmatch(pin)):
+        raise Refuse("no_config:hub.json")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise Refuse("no_config:hub.json") from None
+    if (
+        parts.scheme != "https" or not parts.hostname or port is None or not 1 <= port <= 65535
+        or parts.path not in ("", "/") or parts.query or parts.fragment or parts.username
+    ):
+        raise Refuse("no_config:hub.json")
+    return {"url": url, "pin": pin, "host": parts.hostname, "port": port}
+
+
+CHECK_ZERO = {"fails": 0, "alerted": False, "db_alerted": False}
+
+
+def read_check_state(path: Path, log: Path) -> dict:
+    """hub-check.json; a file that is not a valid state is logged as state_reset and starts again at zero."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return dict(CHECK_ZERO)
+    except (OSError, ValueError):
+        data = None
+    valid = (
+        isinstance(data, dict)
+        and type(data.get("fails")) is int and data["fails"] >= 0
+        and type(data.get("alerted")) is bool and type(data.get("db_alerted")) is bool
+    )
+    if not valid:
+        log_line(log, f"state_reset at={now_iso()}")
+        return dict(CHECK_ZERO)
+    return data
+
+
+def db_age_s(hub_dir: Path) -> float | None:
+    """Seconds since the newest write of hub.db and hub.db-wal; None when neither exists."""
+    times = []
+    for name in ("hub.db", "hub.db-wal"):
+        with contextlib.suppress(OSError):
+            times.append((hub_dir / name).stat().st_mtime)
+    return max(0.0, time.time() - max(times)) if times else None
+
+
+def cmd_hub_check(args) -> int:
+    hub_dir = fleet_home() / "hub"
+    cfg = load_hub_json(hub_dir)
+    state_path, log = hub_dir / "hub-check.json", hub_dir / "hub-check.log"
+    old = read_check_state(state_path, log)
+    now = now_iso()
+    disk = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+    served = hub_probe(cfg["url"], cfg["pin"], args.timeout)
+    state = {
+        "fails": old["fails"], "alerted": old["alerted"], "db_alerted": old["db_alerted"],
+        "checked_at": now, "up_at": old.get("up_at") if isinstance(old.get("up_at"), str) else None,
+        "served_sha256": old.get("served_sha256") if isinstance(old.get("served_sha256"), str) else None,
+        "disk_sha256": disk,
+    }
+    lines: list[str] = []
+    notes: list[str] = []
+    if served is None:
+        state["fails"] += 1
+        lines.append(f"hub_down fails={state['fails']} at={now} url={cfg['url']}")
+        if state["fails"] >= args.fail_after and not state["alerted"]:
+            state["alerted"] = True
+            lines.append(f"hub_alert fails={state['fails']} url={cfg['url']}")
+            notes.append(f"The fleet hub at {cfg['url']} failed {state['fails']} checks in a row.")
+        code = EXIT_CODES["offline"]
+    else:
+        # A served fleet.py that differs from the disk copy is recorded, never alerted (D-22).
+        served_sha = hashlib.sha256(served).hexdigest()
+        word = "hub_recovered" if old["alerted"] else "hub_up"
+        if old["alerted"]:
+            notes.append(f"The fleet hub at {cfg['url']} answers again.")
+        state.update(fails=0, alerted=False, up_at=now, served_sha256=served_sha)
+        lines.append(f"{word} at={now} served_sha256={served_sha} disk_sha256={disk}")
+        code = EXIT_CODES["ok"]
+        age = db_age_s(hub_dir) if args.db_stale_after > 0 else None
+        if age is not None and age > args.db_stale_after * 60:
+            lines.append(f"hub_db_stale age={int(age)}")
+            if not state["db_alerted"]:
+                state["db_alerted"] = True
+                notes.append(f"The fleet hub at {cfg['url']} wrote no hub.db change for {int(age) // 60} minutes.")
+            code = EXIT_CODES["offline"]
+        else:
+            state["db_alerted"] = False
+    write_file_atomic(state_path, json.dumps(state, sort_keys=True).encode("utf-8"))
+    for line in lines:
+        log_line(log, line)
+        if sys.stdout is not None:
+            print(line, flush=True)
+    if args.notify:
+        for note in notes:
+            _notify(note)
+    return code
+
+
+TOAST_APP_ID = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def toast_script(title: str, body: str) -> str:
+    """A PowerShell script that shows one toast; the XML is a single-quoted literal with its quotes doubled."""
+    toast = (
+        "<toast scenario='reminder'><visual><binding template='ToastGeneric'>"
+        f"<text>{xml_escape(title, XML_QUOTES)}</text><text>{xml_escape(body, XML_QUOTES)}</text>"
+        "</binding></visual><actions><action content='Dismiss' arguments='dismiss'"
+        " activationType='system'/></actions></toast>"
+    )
+    return (
+        "$ErrorActionPreference = 'Stop'; try { "
+        "[void][Windows.UI.Notifications.ToastNotificationManager, "
+        "Windows.UI.Notifications, ContentType = WindowsRuntime]; "
+        "[void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, "
+        "ContentType = WindowsRuntime]; "
+        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+        f"$xml.LoadXml({ps_quote(toast)}); "
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+        f"{ps_quote(TOAST_APP_ID)}).Show([Windows.UI.Notifications.ToastNotification]::new($xml)); "
+        "exit 0 } catch { exit 1 }\n"
+    )
+
+
+def _notify(message: str) -> bool:
+    """Tell the human (D-9): a toast through powershell.exe with no window, msg.exe when the toast fails.
+
+    Off Windows there is no route and the hub-check.log line is the record. True when one route works.
+    """
+    if side_effects_off():
+        raise Refuse("side_effects_off")
+    if sys.platform != "win32":
+        return False
+    title = "Fleet hub"
+    try:
+        shown = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "-"],
+            input=toast_script(title, message).encode("utf-8"), capture_output=True,
+            timeout=60, creationflags=NO_WINDOW,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        shown = False
+    if shown:
+        return True
+    user = os.environ.get("USERNAME")
+    if not user:
+        return False
+    try:
+        return subprocess.run(
+            ["msg.exe", user, "/TIME:3600", f"{title} - {message}"],
+            capture_output=True, timeout=60, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _run_ps(script: str) -> tuple[int, str, str]:
+    """Run one Windows PowerShell script with no window; (exit code, stdout, stderr) as UTF-8 text."""
+    if side_effects_off():
+        raise Refuse("side_effects_off")
+    full = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; " + script
+    encoded = base64.b64encode(full.encode("utf-16-le")).decode("ascii")
+    try:
+        done = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True, timeout=120, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", f"{type(e).__name__}: {e}"
+    return (
+        done.returncode,
+        done.stdout.decode("utf-8", errors="replace"),
+        done.stderr.decode("utf-8", errors="replace"),
+    )
+
+
+def ps_quote(text: str) -> str:
+    """A single-quoted PowerShell literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+TASK_START = "2026-01-01T00:00:00"
+
+
+def task_document(name: str, triggers: str, principal: str, settings: str, command: Path, arguments: str,
+                  workdir: Path) -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        f'<Task version="1.2" xmlns="{TASK_NS}">\n'
+        "  <RegistrationInfo>\n"
+        "    <Description>Fleet hub supervision (fleet.py hub-task).</Description>\n"
+        f"    <URI>{xml_escape(HUB_TASK_PATH + name)}</URI>\n"
+        "  </RegistrationInfo>\n"
+        f"  <Triggers>\n{triggers}  </Triggers>\n"
+        f'  <Principals>\n    <Principal id="Author">\n{principal}    </Principal>\n  </Principals>\n'
+        "  <Settings>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <AllowHardTerminate>true</AllowHardTerminate>\n"
+        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n"
+        "    <AllowStartOnDemand>true</AllowStartOnDemand>\n"
+        "    <Enabled>true</Enabled>\n"
+        "    <Hidden>false</Hidden>\n"
+        "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n"
+        "    <WakeToRun>false</WakeToRun>\n"
+        f"{settings}"
+        "  </Settings>\n"
+        '  <Actions Context="Author">\n'
+        "    <Exec>\n"
+        f"      <Command>{xml_escape(str(command))}</Command>\n"
+        f"      <Arguments>{xml_escape(arguments)}</Arguments>\n"
+        f"      <WorkingDirectory>{xml_escape(str(workdir))}</WorkingDirectory>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+    )
+
+
+def time_trigger(minutes: int) -> str:
+    """A time trigger that repeats every `minutes` with no duration, so it repeats for good."""
+    return (
+        "    <TimeTrigger>\n"
+        f"      <Repetition>\n        <Interval>PT{minutes}M</Interval>\n"
+        "        <StopAtDurationEnd>false</StopAtDurationEnd>\n      </Repetition>\n"
+        f"      <StartBoundary>{TASK_START}</StartBoundary>\n"
+        "      <Enabled>true</Enabled>\n"
+        "    </TimeTrigger>\n"
+    )
+
+
+def hub_task_xml(url: str, pin: str, python: Path, user: str, log: Path) -> dict[str, str]:
+    """The two HUB_TASKS definitions (pure). The HUB_* values are read at call time."""
+    parts = urlsplit(url)
+    fleet_py = Path(__file__).resolve()
+    root = fleet_py.parents[2]
+    who = f"      <UserId>{xml_escape(user)}</UserId>\n"
+    hub_args = (
+        f'-I "{fleet_py}" hub --host {parts.hostname} --port {parts.port} --log "{log}" --expect-pin {pin}'
+    )
+    check_args = f'-I "{fleet_py}" hub-check --fail-after {HUB_FAIL_AFTER} --notify'
+    hub_name, check_name = HUB_TASKS
+    return {
+        hub_name: task_document(
+            hub_name,
+            time_trigger(HUB_RESTART_MIN),
+            who + "      <LogonType>S4U</LogonType>\n      <RunLevel>LeastPrivilege</RunLevel>\n",
+            "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n    <Priority>5</Priority>\n",
+            python, hub_args, root,
+        ),
+        check_name: task_document(
+            check_name,
+            "    <LogonTrigger>\n      <Enabled>true</Enabled>\n"
+            f"  {who}    </LogonTrigger>\n" + time_trigger(HUB_CHECK_MIN),
+            who + "      <LogonType>InteractiveToken</LogonType>\n      <RunLevel>LeastPrivilege</RunLevel>\n",
+            "    <ExecutionTimeLimit>PT3M</ExecutionTimeLimit>\n",
+            python.with_name("pythonw.exe"), check_args, root,
+        ),
+    }
+
+
+# The fields hub-task check compares, each with the Task Scheduler default for a missing element.
+# A path of None marks a field read from each trigger: the sorted trigger kinds, or for each
+# trigger kind=value of the TRIGGER_FIELDS element. The account fields compare without case,
+# as Windows account names do.
+TASK_FIELDS = (
+    ("LogonType", "t:Principals/t:Principal/t:LogonType", ""),
+    ("UserId", "t:Principals/t:Principal/t:UserId", ""),
+    ("Triggers", None, ""),
+    ("TriggerEnabled", None, "true"),
+    ("EndBoundary", None, ""),
+    ("LogonUser", "t:Triggers/t:LogonTrigger/t:UserId", ""),
+    ("Interval", "t:Triggers/t:TimeTrigger/t:Repetition/t:Interval", ""),
+    ("Duration", "t:Triggers/t:TimeTrigger/t:Repetition/t:Duration", ""),
+    ("MultipleInstancesPolicy", "t:Settings/t:MultipleInstancesPolicy", "IgnoreNew"),
+    ("ExecutionTimeLimit", "t:Settings/t:ExecutionTimeLimit", "PT72H"),
+    ("StartWhenAvailable", "t:Settings/t:StartWhenAvailable", "false"),
+    ("Priority", "t:Settings/t:Priority", "7"),
+    ("Enabled", "t:Settings/t:Enabled", "true"),
+    ("Command", "t:Actions/t:Exec/t:Command", ""),
+    ("Arguments", "t:Actions/t:Exec/t:Arguments", ""),
+    ("WorkingDirectory", "t:Actions/t:Exec/t:WorkingDirectory", ""),
+)
+TRIGGER_FIELDS = {"TriggerEnabled": "Enabled", "EndBoundary": "EndBoundary"}
+TASK_FIELDS_NOCASE = frozenset({"UserId", "LogonUser"})
+
+
+def task_fields(text: str) -> dict[str, str]:
+    """The compared fields of one task XML text (as built or as Export-ScheduledTask prints it)."""
+    root = ElementTree.fromstring(text.lstrip("﻿").strip())
+    ns = {"t": TASK_NS}
+    box = root.find("t:Triggers", ns)
+    triggers = [] if box is None else list(box)
+    out = {}
+    for field, path, default in TASK_FIELDS:
+        if path is None:
+            values = []
+            for trigger in triggers:
+                kind = trigger.tag.rsplit("}", 1)[-1]
+                if field == "Triggers":
+                    values.append(kind)
+                    continue
+                node = trigger.find(f"t:{TRIGGER_FIELDS[field]}", ns)
+                values.append(f"{kind}={default if node is None or node.text is None else node.text.strip()}")
+            out[field] = ",".join(sorted(values))
+            continue
+        node = root.find(path, ns)
+        value = default if node is None or node.text is None else node.text.strip()
+        out[field] = value.lower() if field in TASK_FIELDS_NOCASE else value
+    return out
+
+
+def task_export_script(name: str) -> str:
+    """Export one HUB_TASKS task; each UserId (a SID or an account) is printed as DOMAIN\\user."""
+    return (
+        f"$x = [xml](Export-ScheduledTask -TaskName {ps_quote(name)} -TaskPath {ps_quote(HUB_TASK_PATH)}); "
+        "foreach ($u in @($x.GetElementsByTagName('UserId'))) { try { $v = $u.InnerText.Trim(); "
+        "if ($v -like 'S-1-*') { $sid = New-Object System.Security.Principal.SecurityIdentifier $v } "
+        "else { $sid = (New-Object System.Security.Principal.NTAccount $v)"
+        ".Translate([System.Security.Principal.SecurityIdentifier]) }; "
+        "$u.InnerText = $sid.Translate([System.Security.Principal.NTAccount]).Value } catch { } }; "
+        "$x.OuterXml"
+    )
+
+
+def hub_task_user() -> str:
+    """DOMAIN\\user of the current user, the task principal."""
+    domain = os.environ.get("USERDOMAIN") or platform.node()
+    return f"{domain}\\{getpass.getuser()}"
+
+
+def cmd_hub_task(args) -> int:
+    if sys.platform != "win32":
+        raise Refuse("windows_only")
+    hub_dir = fleet_home() / "hub"
+    cfg = load_hub_json(hub_dir)
+    python = Path(sys.executable)
+    if not python.with_name("pythonw.exe").is_file():
+        raise Refuse("pythonw_missing")
+    xml = hub_task_xml(cfg["url"], cfg["pin"], python, hub_task_user(), hub_dir / "hub.log")
+    if args.action == "show":
+        for name in HUB_TASKS:
+            print(xml[name], flush=True)
+        return EXIT_CODES["ok"]
+    if args.action == "install":
+        for name in HUB_TASKS:
+            code, out, err = _run_ps(
+                f"Register-ScheduledTask -Xml {ps_quote(xml[name])} -TaskName {ps_quote(name)}"
+                f" -TaskPath {ps_quote(HUB_TASK_PATH)} -Force | Out-Null"
+            )
+            if code != 0:
+                if sys.stderr is not None:
+                    print((err or out).strip(), file=sys.stderr, flush=True)
+                raise Refuse(f"task_install_failed:{name}")
+            print(f"task_installed:{name}", flush=True)
+        return EXIT_CODES["ok"]
+    drift = []
+    for name in HUB_TASKS:
+        code, out, _err = _run_ps(task_export_script(name))
+        if code != 0 or not out.strip():
+            drift.append(f"task_drift:{name}:missing")
+            continue
+        try:
+            got = task_fields(out)
+        except ElementTree.ParseError:
+            drift.append(f"task_drift:{name}:unreadable")
+            continue
+        want = task_fields(xml[name])
+        drift.extend(f"task_drift:{name}:{field}" for field, _, _ in TASK_FIELDS if got[field] != want[field])
+    for line in drift:
+        print(line, flush=True)
+    if drift:
+        return EXIT_CODES["failed"]
+    print("task_ok", flush=True)
+    return EXIT_CODES["ok"]
+
+
+def int_range(low: int, high: int):
+    def parse(value: str) -> int:
+        try:
+            number = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"an integer from {low} to {high}") from None
+        if not low <= number <= high:
+            raise argparse.ArgumentTypeError(f"an integer from {low} to {high}")
+        return number
+
+    return parse
+
+
+def float_range(low: float, high: float):
+    def parse(value: str) -> float:
+        try:
+            number = float(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"a number from {low:g} to {high:g}") from None
+        if not low <= number <= high:
+            raise argparse.ArgumentTypeError(f"a number from {low:g} to {high:g}")
+        return number
+
+    return parse
 
 
 def write_file_atomic(path: Path, data: bytes) -> None:
@@ -2691,7 +3275,20 @@ def build_parser() -> argparse.ArgumentParser:
     hub.add_argument("--host", default="127.0.0.1")
     hub.add_argument("--port", type=int, default=DEFAULT_PORT)
     hub.add_argument("--offline-after", type=float, default=OFFLINE_AFTER_S)
+    hub.add_argument("--log", default=None, help="the hub log (default <fleet home>/hub/hub.log)")
+    hub.add_argument("--expect-pin", type=parse_pin, default=None,
+                     help="refuse to start unless hub.crt exists and has this pin")
     hub.set_defaults(fn=cmd_hub)
+    check = sub.add_parser("hub-check", help="Probe the hub once; alert the human on a long outage")
+    check.add_argument("--fail-after", type=int_range(1, 10), default=HUB_FAIL_AFTER)
+    check.add_argument("--db-stale-after", type=int_range(0, 1440), default=HUB_DB_STALE_MIN,
+                       help="minutes; 0 turns the hub.db check off")
+    check.add_argument("--timeout", type=float_range(1, 60), default=HUB_CHECK_TIMEOUT_S)
+    check.add_argument("--notify", action="store_true")
+    check.set_defaults(fn=cmd_hub_check)
+    hub_task = sub.add_parser("hub-task", help="Show, install or check the two hub scheduled tasks (Windows)")
+    hub_task.add_argument("action", choices=("show", "install", "check"))
+    hub_task.set_defaults(fn=cmd_hub_task)
     pair = sub.add_parser("pair", help="Register this machine as a pending member")
     pair.add_argument("--hub", required=True)
     pair.add_argument("--pin", required=True, type=parse_pin)

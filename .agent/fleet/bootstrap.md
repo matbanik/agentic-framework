@@ -236,3 +236,29 @@ The project's manifest is `<project>/.agent/fleet.json`, published to the hub fr
    in step 2 of the Windows part (step 1 of the Linux and macOS parts) and check its hash. If it differs, delete the file and stop.
 3. Start the member again. On Linux, run `sudo systemctl start fleet-member`. On macOS, run
    `sudo launchctl kickstart -k system/fleet.member`.
+
+## Hub
+
+The hub runs on the orchestrator machine, on Windows, under two scheduled tasks in the `\Fleet\` folder.
+`\Fleet\Fleet hub` starts the hub every 5 minutes, whether you are logged on or not; a second copy refuses
+to start while one runs, so the task only restarts a hub that stopped. `\Fleet\Fleet hub check` runs
+`fleet.py hub-check` every 5 minutes while you are logged on. It probes the hub and tells you when the hub
+is down at two checks in a row, or when `hub.db` has not changed for 15 minutes.
+
+1. Start the hub by hand once, so that it makes its certificate and its `hub.json`.
+2. Run `python "$FleetHome\fleet.py" hub-task show` and read the two task definitions that it prints.
+3. Run `python "$FleetHome\fleet.py" hub-task install`. It registers both tasks for the current user.
+4. Run `python "$FleetHome\fleet.py" hub-task check`. It prints `task_ok` when both tasks match, or one
+   `task_drift:<task>:<field>` line for each difference. If it reports drift, run step 3 again.
+
+Read the hub's record in the `hub` folder of the fleet home:
+
+- `hub.log` has one `hub_start` line for each start and one `hub_stop reason=<reason>` line for each stop.
+  A start line with `prev=unclean` tells you that the hub before it stopped without its stop line: the
+  process was killed, or the machine lost power. One old copy is kept as `hub.log.1`.
+- `hub-check.log` has one line for each check: `hub_up`, `hub_down`, `hub_alert`, `hub_recovered` or
+  `hub_db_stale`.
+
+To go back to a hub that you start by hand, run `Disable-ScheduledTask -TaskPath '\Fleet\' -TaskName 'Fleet hub'`
+and `Disable-ScheduledTask -TaskPath '\Fleet\' -TaskName 'Fleet hub check'`, then start the hub with
+`python "$FleetHome\fleet.py" hub`.
