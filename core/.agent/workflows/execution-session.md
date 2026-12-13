@@ -106,7 +106,7 @@ permission to spawn. Do not reload completed independent rows wholesale after re
 
 When a row cannot run because another session holds a resource, write wait records. The stage 3 report uses them to measure how long sessions wait and what they do during the wait. Write each record with one command:
 
-`uv run python tools/coordination_events.py record --kind <kind> --session <session id> --plan <plan folder name> --row <row id> --reason <code> --scope <resource>`
+`rtk proxy uv run python tools/coordination_events.py record --kind <kind> --session <session id> --plan <plan folder name> --row <row id> --reason <code> --scope <resource> > {{RECEIPTS_DIR}}/<plan folder name>/wait-record.txt 2>&1; code=$?; tail -n 5 {{RECEIPTS_DIR}}/<plan folder name>/wait-record.txt; exit $code`
 
 Write each session kind at its moment:
 

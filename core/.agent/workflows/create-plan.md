@@ -394,7 +394,7 @@ If ANY check fails, fix the plan before presenting in Step 5.
 > conservative default; see `.agent/docs/harness-profiles.md`), Step 5c's auto-continue
 > is disabled — see Step 5c for the exact rule.
 >
-> **Small session:** a session with a classification record (`GUARDRAILS.md` SIGN 1, `human-decision-protocol.md` §6, Small session) skips Steps 5a–5b. Run `rtk proxy uv run python tools/orch_store.py exemption-show --db <store> --campaign <id> --session <id> > {{RECEIPTS_DIR}}/<slug>/exemption.txt 2>&1`, then read the receipt. It holds `exemption_ok ledger=<L-n>` only for a classified session whose record is older than its first job. Go to Step 5c with that line. No step writes a verdict file.
+> **Small session:** a session with a classification record (`GUARDRAILS.md` SIGN 1, `human-decision-protocol.md` §6, Small session) skips Steps 5a–5b. Run `rtk proxy uv run python tools/orch_store.py exemption-show --db <store> --campaign <id> --session <id> > {{RECEIPTS_DIR}}/<slug>/exemption.txt 2>&1`, then read the receipt. It holds `exemption_ok ledger=<L-n>` only for a classified session whose record is older than its first job. Go to Step 5c with that line. No step writes a verdict file. The full receipt form of that command is `rtk proxy uv run python tools/orch_store.py exemption-show --db <store> --campaign <id> --session <id> > {{RECEIPTS_DIR}}/<slug>/exemption.txt 2>&1; code=$?; tail -n 5 {{RECEIPTS_DIR}}/<slug>/exemption.txt; exit $code`.
 
 After generating the plan in Step 4, immediately dispatch it for critical review — unless PROFILE EGRESS_PRECEDENCE forbids external dispatch, in which case stop for B4's named human reviewer (that stop is **not SIGN 1**; self-review remains prohibited):
 
