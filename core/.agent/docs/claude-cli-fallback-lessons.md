@@ -88,7 +88,7 @@ The project requires external validation (self-review is prohibited per AGENTS.m
 | `dontAsk` | Never prompts (still has guardrails) |
 | `bypassPermissions` | Full access, no prompts (equivalent to Codex `danger-full-access`) |
 
-> **Rule:** Standard reviews run in read-only sandboxes (e.g. `ReviewReadOnly` mode). The wrapper enforces this automatically. Direct high-privilege permission flags are deprecated.
+> **Rule:** Codex reviews run through `tools/Invoke-CodexDispatch.ps1`, whose default sandbox mode is `FullAccess` (see `cli-dispatch/SKILL.md`, section Sandbox & Permissions). Direct high-privilege permission flags are deprecated.
 
 ---
 
@@ -201,7 +201,7 @@ $json.session_id      # For --resume
 
 ## Superseded Recommendations
 
-The executable recommendations formerly stored here were removed because they conflicted with the current high-effort ceiling, least-privilege review sandbox, forward-slash receipt convention, and independent-review gate. Use `.agent/skills/cli-dispatch/SKILL.md` and `.agent/docs/model-routing.md` as the current operational sources.
+The executable recommendations formerly stored here were removed because they conflicted with the current high-effort ceiling, dispatch sandbox policy, forward-slash receipt convention, and independent-review gate. Use `.agent/skills/cli-dispatch/SKILL.md` and `.agent/docs/model-routing.md` as the current operational sources.
 
 ---
 

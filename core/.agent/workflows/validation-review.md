@@ -51,7 +51,8 @@ Use this workflow when validating a completed MEU. Codex is the **validation age
 **Dispatch command:** (effort per `cli-dispatch/SKILL.md` §Reviewer Effort Policy — `medium` for routine review, `high` for hard/risk-path; `max`/`xhigh` only for tagged deep sub-reviews)
 ```powershell
 powershell -NoProfile -File tools/Invoke-CodexDispatch.ps1 `
-  -Mode ReviewReadOnly `
+  -Mode FullAccess `
+  -FullAccessJustification "Codex review runs shell commands and writes P0 receipts to the receipts directory; full access is the {{PROJECT_NAME_TITLE}} default for Codex dispatches." `
   -LoopId $LOOP_ID `
   -Kind execution `
   -ReasoningEffort medium `
@@ -246,7 +247,7 @@ Create or append to the handoff artifact:
 
 ### Review Provenance (REQUIRED — orchestrator fills this)
 - **Reviewer**: Codex CLI (`independent_reviewer`)
-- **Dispatch command**: `powershell -File tools/Invoke-CodexDispatch.ps1 -Mode ReviewReadOnly -LoopId {loop-id} -Kind execution -ReasoningEffort {effort} -DispatchId validation -PromptText ...`
+- **Dispatch command**: `powershell -File tools/Invoke-CodexDispatch.ps1 -Mode FullAccess -FullAccessJustification "Codex review runs shell commands and writes P0 receipts to the receipts directory; full access is the {{PROJECT_NAME_TITLE}} default for Codex dispatches." -LoopId {loop-id} -Kind execution -ReasoningEffort {effort} -DispatchId validation -PromptText ...`
 - **Output file**: `{{RECEIPTS_DIR}}/dispatch/validation/final.json`
 - **Log file**: `{{RECEIPTS_DIR}}/dispatch/validation/events.jsonl.gz` (or `events.jsonl`)
 - **Timestamp**: {YYYY-MM-DD HH:MM TZ}

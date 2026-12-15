@@ -93,7 +93,7 @@ it is flagged in the verdict, and it is reachable only when rung 1 is not.
 
 The chain, in order:
 
-1. **`independent_reviewer`** — primary. Cross-vendor; read-only sandbox; code review
+1. **`independent_reviewer`** — primary. Cross-vendor; full access through the PowerShell wrapper default (`FullAccess`); code review
    is first-class (reviews a branch/commit, reports prioritized findings, never edits
    the tree). Effort: the class's `effort_default` for routine work, one tier up for
    risk-paths and contract surfaces, never above the snapshot's declared

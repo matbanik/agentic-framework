@@ -52,7 +52,7 @@ None of the above?
 Read (your harness `read_tool`; e.g. `view_file {{PROJECT_ROOT}}\.agent\skills\cli-dispatch\SKILL.md`) `.agent/skills/cli-dispatch/SKILL.md`.
 
 Follow the command template for the selected agent. Key rules:
-- For Codex: Use the `Invoke-CodexDispatch.ps1` wrapper script (no `$null |` prefix needed).
+- For Codex: Use the `Invoke-CodexDispatch.ps1` wrapper script (no `$null |` prefix needed). The default sandbox mode of that wrapper is `FullAccess`; every command block still passes `-Mode FullAccess` and the standard `-FullAccessJustification` text of the skill.
 - For Claude: Use the `Invoke-ClaudeDispatch.ps1` wrapper script. It feeds the prompt file on stdin (no stdin hang), passes `--output-format json`, and writes `status.json` with the `session_id`.
 - Always suffix wrapper dispatches with `*> {{RECEIPTS_DIR}}/dispatch/<agent>-*.txt`.
 

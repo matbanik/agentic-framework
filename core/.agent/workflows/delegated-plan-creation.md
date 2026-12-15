@@ -260,7 +260,8 @@ number and no prose copy to drift.
 
 ```powershell
 powershell -NoProfile -File tools/Invoke-CodexDispatch.ps1 `
-  -Mode ReviewReadOnly `
+  -Mode FullAccess `
+  -FullAccessJustification "Codex review runs shell commands and writes P0 receipts to the receipts directory; full access is the {{PROJECT_NAME_TITLE}} default for Codex dispatches." `
   -LoopId $LOOP_ID `
   -Kind plan `
   -ReasoningEffort high `
@@ -315,7 +316,8 @@ Get-Content .agent/context/handoffs/{project-slug}-plan-critical-review.md
 
 ```powershell
 powershell -NoProfile -File tools/Invoke-CodexDispatch.ps1 `
-  -Mode ReviewReadOnly `
+  -Mode FullAccess `
+  -FullAccessJustification "Codex review runs shell commands and writes P0 receipts to the receipts directory; full access is the {{PROJECT_NAME_TITLE}} default for Codex dispatches." `
   -LoopId $LOOP_ID `
   -Kind plan `
   -ReasoningEffort medium `

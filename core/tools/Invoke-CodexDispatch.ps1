@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $false)]
     [ValidateSet('ReviewReadOnly', 'ReviewWorkspace', 'FullAccess')]
-    [string]$Mode = 'ReviewReadOnly',
+    [string]$Mode = 'FullAccess',
 
     [Parameter(Mandatory = $false)]
     [ValidateSet('medium', 'high', 'xhigh', 'max')]
@@ -149,6 +149,12 @@ param(
     [Parameter(Mandatory = $false)]
     [string]$ForkDispatchId
 )
+
+# Full access is the default sandbox mode. A call that omits -Mode and
+# -FullAccessJustification gets this fixed text. The text is never written to status.json,
+# receipt.txt or any other output.
+$DefaultFullAccessJustification = 'Codex review runs shell commands and writes P0 receipts to the receipts directory; full access is the {{PROJECT_NAME_TITLE}} default for Codex dispatches.'
+$modeSource = if ($PSBoundParameters.ContainsKey('Mode')) { 'explicit' } else { 'default' }
 
 # The single canonical set of classes whose sessions are never continued
 # (resume or fork), as target or as source. A review must not inherit an
@@ -1116,6 +1122,15 @@ if (-not ($canonicalOutputDir -eq $parentOutputDir -or $canonicalOutputDir.Start
     exit 1
 }
 
+# Default justification. Only a call that omitted -Mode and gave no justification text
+# gets the fixed text. The gate below still validates the value, so a caller text that is
+# too short or only whitespace is refused even when the mode defaulted.
+$justificationSource = 'caller'
+if ($Mode -eq 'FullAccess' -and $modeSource -eq 'default' -and [string]::IsNullOrEmpty($FullAccessJustification)) {
+    $FullAccessJustification = $DefaultFullAccessJustification
+    $justificationSource = 'wrapper-default'
+}
+
 # Validate FullAccess
 if ($Mode -eq 'FullAccess') {
     if ([string]::IsNullOrEmpty($FullAccessJustification)) {
@@ -1350,7 +1365,8 @@ if (-not $SkipCodexVersionCheck) {
 # Sandbox Mapping
 # ReviewReadOnly/ReviewWorkspace map to workspace-write + writable_roots={{RECEIPTS_DIR}}
 # Probe adopter sandbox capabilities; temp output alone does not require FullAccess.
-# Use that mode only for an explicitly justified authorized exception.
+# FullAccess is the default mode: a call that omits -Mode runs danger-full-access.
+# ReviewReadOnly and ReviewWorkspace stay selectable by name.
 # Product/plan write-scope restrictions remain in the review prompt; see cli-dispatch.
 $sandboxLevel = switch ($Mode) {
     'ReviewReadOnly' { 'workspace-write' }
@@ -1896,6 +1912,7 @@ $statusManifest = [ordered]@{
     dispatch_kind = $dispatchKind
     timeout_floor_applied = [bool]$timeoutFloorApplied
     mode = $Mode
+    mode_source = $modeSource
     sandbox = $sandboxLevel
     reasoning_effort = $ReasoningEffort
     retention = $Retention
@@ -1945,7 +1962,8 @@ $statusManifest = [ordered]@{
 if ($Mode -eq 'FullAccess') {
     $len = $FullAccessJustification.Length
     $bucket = if ($len -le 79) { "20-79" } elseif ($len -le 199) { "80-199" } else { "200-plus" }
-    $statusManifest["full_access_justification_supplied"] = $true
+    $statusManifest["full_access_justification_supplied"] = ($justificationSource -eq 'caller')
+    $statusManifest["full_access_justification_source"] = $justificationSource
     $statusManifest["full_access_justification_redacted"] = "[REDACTED]"
     $statusManifest["full_access_justification_length_bucket"] = $bucket
 }
@@ -1964,6 +1982,7 @@ Dispatch ID: $DispatchId
 Model: $Model
 Mode: $Mode
 Sandbox: $sandboxLevel
+Mode Source: $modeSource
 Exit Code: $wrapperExitCode
 Child Exit Code: $exitCode
 Start: $startUtc

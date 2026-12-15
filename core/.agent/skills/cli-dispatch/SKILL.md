@@ -14,7 +14,7 @@ Route specialized work to the right external CLI:
 | **Codex** | `codex` via `tools/Invoke-CodexDispatch.ps1` | Validation / review / image gen | Wrapper only — never bare `codex exec` |
 | **Claude** | `claude` via `tools/Invoke-ClaudeDispatch.ps1` | Creative writing / critical decisions / reviewer fallback rung | Wrapper only — never a bare headless launch |
 
-Each wrapper manages parameter validation, the permission level (the Codex wrapper: least-privilege sandboxing), artifact structure, the session ID, and exit code propagation. The Codex wrapper also parses token usage.
+Each wrapper manages parameter validation, the permission level (the Codex wrapper: the sandbox of the chosen mode, `FullAccess` by default), artifact structure, the session ID, and exit code propagation. The Codex wrapper also parses token usage.
 
 ---
 
@@ -50,7 +50,15 @@ Never manually parse, edit, or attempt to repair the `auth.json` file. All authe
 
 ## Sandbox & Permissions
 
-To maintain a secure development environment, dispatches default to the least-privilege sandbox needed for the task.
+`FullAccess` is the default mode of the PowerShell wrapper `tools/Invoke-CodexDispatch.ps1`. A dispatch that omits `-Mode` runs with the `danger-full-access` sandbox. When that call also omits `-FullAccessJustification`, the wrapper supplies this standard text, and it never writes the text to `status.json`, `receipt.txt` or any other output:
+
+> Codex review runs shell commands and writes P0 receipts to the receipts directory; full access is the {{PROJECT_NAME_TITLE}} default for Codex dispatches.
+
+Every command block in the dispatch docs still passes `-Mode FullAccess` and `-FullAccessJustification` with that same text, so the docs do not lean on the wrapper. A caller text of fewer than 20 non-whitespace characters is refused even when the call omitted `-Mode`, and an explicit `-Mode FullAccess` with no text is refused.
+
+`status.json` records `mode_source` (`explicit` or `default`) and, for full access, `full_access_justification_source` (`caller` or `wrapper-default`); `receipt.txt` has a `Mode Source:` line.
+
+`ReviewReadOnly` and `ReviewWorkspace` stay selectable with an explicit `-Mode`. `-BenchmarkIsolation` still needs an explicit `-Mode ReviewReadOnly`: a call that omits `-Mode` is refused. The POSIX wrapper `tools/Invoke-CodexDispatch.sh` keeps `ReviewReadOnly` as its default and has no standard text, so its command blocks pass `--Mode FullAccess` and `--FullAccessJustification` with the text above.
 
 The `-Mode` parameter maps to the Codex sandbox levels:
 
@@ -58,7 +66,7 @@ The `-Mode` parameter maps to the Codex sandbox levels:
 |------|---------------|-------------|
 | `ReviewReadOnly` | `workspace-write` + `writable_roots=["{{RECEIPTS_DIR}}"]` | Least-privilege review mode **when the Windows sandbox helper is healthy**. Intended to allow workspace + `{{RECEIPTS_DIR}}` writes; product/plan edits stay forbidden by the review prompt. |
 | `ReviewWorkspace`| `workspace-write` + `writable_roots=["{{RECEIPTS_DIR}}"]` | Same sandbox boundary as `ReviewReadOnly`; use when the task may need broader in-workspace edits beyond a review handoff. |
-| `FullAccess` | `danger-full-access` | Explicit exception when a reproduced sandbox capability failure prevents authorized work. It is not required merely for temp output. Requires `-FullAccessJustification` (min 20 characters). Product/plan edits remain forbidden by the review workflow prompt. |
+| `FullAccess` | `danger-full-access` | The default mode of the PowerShell wrapper; the POSIX wrapper needs `--Mode FullAccess`. An explicit `-Mode FullAccess` requires `-FullAccessJustification` (min 20 characters); a call that omits `-Mode` gets the standard text from the PowerShell wrapper. Product/plan edits remain forbidden by the review workflow prompt. |
 
 > [!CAUTION]
 > **Verify the adopter's sandbox.** Probe the required repository/receipt reads and writes
@@ -278,7 +286,8 @@ When the project runs in an executor worktree (`tools/executor_worktree.py`), th
 ```powershell
 pwsh -NoProfile -File tools/Invoke-CodexDispatch.ps1 `
   -LoopId review-core-index-2026-09-07 `
-  -Mode ReviewReadOnly `
+  -Mode FullAccess `
+  -FullAccessJustification "Codex review runs shell commands and writes P0 receipts to the receipts directory; full access is the {{PROJECT_NAME_TITLE}} default for Codex dispatches." `
   -ReasoningEffort medium `
   -PromptText "Review the changes in packages/core/src/index.ts for potential logic errors."
 ```
@@ -289,7 +298,8 @@ pwsh -NoProfile -File tools/Invoke-CodexDispatch.ps1 `
 pwsh -NoProfile -File tools/Invoke-CodexDispatch.ps1 `
   -LoopId review-core-index-2026-09-07 `
   -Kind execution `
-  -Mode ReviewReadOnly `
+  -Mode FullAccess `
+  -FullAccessJustification "Codex review runs shell commands and writes P0 receipts to the receipts directory; full access is the {{PROJECT_NAME_TITLE}} default for Codex dispatches." `
   -ReasoningEffort high `
   -OutputSchema .agent/schemas/review-verdict.schema.v2.json `
   -PromptFile {{RECEIPTS_DIR}}/dispatch/review-prompt.txt
@@ -436,7 +446,8 @@ Do not call bare `codex exec` for reviews — use one of the wrappers.
 # From the adopter repo root, under pwsh:
 pwsh -NoProfile -File tools/Invoke-CodexDispatch.ps1 \
   -LoopId "$LOOP_ID" \
-  -Mode ReviewReadOnly \
+  -Mode FullAccess \
+  -FullAccessJustification "Codex review runs shell commands and writes P0 receipts to the receipts directory; full access is the {{PROJECT_NAME_TITLE}} default for Codex dispatches." \
   -ReasoningEffort medium \
   -OutputSchema .agent/schemas/review-verdict.schema.v2.json \
   -PromptFile "$RECEIPTS_DIR/dispatch/review-prompt.txt" \
@@ -452,7 +463,8 @@ exit $code
 chmod +x tools/Invoke-CodexDispatch.sh
 tools/Invoke-CodexDispatch.sh \
   --LoopId "$LOOP_ID" \
-  --Mode ReviewReadOnly \
+  --Mode FullAccess \
+  --FullAccessJustification "Codex review runs shell commands and writes P0 receipts to the receipts directory; full access is the {{PROJECT_NAME_TITLE}} default for Codex dispatches." \
   --ReasoningEffort medium \
   --OutputSchema .agent/schemas/review-verdict.schema.v2.json \
   --PromptFile "$RECEIPTS_DIR/dispatch/review-prompt.txt" \
