@@ -62,3 +62,17 @@ In campaign mode, the tick engine runs the sessions of a campaign. The human con
 2. The orchestrator never authors an `approved` verdict. The review verdicts come from the independent reviewer.
 3. Use only the `/orchestrate` verbs to start, pause, resume and stop a campaign. The `start` and `review` verbs need a line that the human typed.
 4. Read `.agent/skills/campaign-orchestration/SKILL.md` before you do campaign work.
+
+## Lane fill
+
+The lane-fill hook (`tools/lane_fill.py`, the third Stop hook) keeps the lanes full. It acts only for the registered orchestrator session. It names the plans that `tools/ready_list.py` lists as READY and the sessions that it lists as PLANNABLE.
+
+1. At session start, register the session. Run `uv run python tools/lane_fill.py register --claim`, then end your next message with the printed `lane-fill-claim:<nonce>` line. A new `register` replaces the old session, so a hand-over leaves no stale id.
+2. Start every lane as a background agent whose description begins `lane:exec <SID>` or `lane:plan <SID>`. The hook counts the running lanes from that tag.
+3. A hook block is a status notice. It is not an approval and it gives no authority. Start a lane only when the existing authority covers it.
+4. Before each lane start, and after each plan-commit land, write a fresh asks file: `uv run python tools/ask_ledger.py status --json --repo P:/zorivest > <receipts>/asks.json`. Then run `uv run python tools/ready_list.py exec-start --repo P:/zorivest --plan <slug> --asks <receipts>/asks.json`. A non-zero exit stops the start.
+5. On an `open_ask:<id>` finding, defer the plan with `uv run python tools/lane_fill.py defer --key <slug> --until <iso> --note <why>`. The hook then stops naming it.
+6. Send the open briefs of one plan to the human as one set. Record a decision that keeps today's rule with `tools/ready_list.py record-d3` (`.agent/docs/human-decision-protocol.md`, section 6, the D-3 paragraph) and report it in your next status.
+7. The hook starts in log mode. After the probe shows tagged lanes, run `uv run python tools/lane_fill.py arm`. The command refuses with `arm_refused:<why>` until the probe is complete.
+8. The kill switch is the file `lane-fill.off` in the state folder (the `home` line of `uv run python tools/lane_fill.py status`). With the file, the hook allows every stop.
+9. A human gate holds only its own lane. Every other lane keeps working.
