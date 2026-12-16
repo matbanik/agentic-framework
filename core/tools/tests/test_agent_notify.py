@@ -975,6 +975,7 @@ def test_starttls_failure_never_logs_in(
     assert rec.messages() == []
 
 
+@pytest.mark.serial  # PE7b MEU-876 D1: a wall-clock budget; gate load broke it
 def test_delivery_total_deadline(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1216,6 +1217,7 @@ def test_detached_mode_writes_pending_and_spawns(
     assert statistics.median(timings) < 0.150, timings
 
 
+@pytest.mark.serial  # PE7b MEU-876 D2: a wall-clock budget; gate load broke it
 def test_sync_mode_delivers_in_process_within_budget(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1485,6 +1487,7 @@ def _stall_credential(
     return release
 
 
+@pytest.mark.serial  # PE7b MEU-876 D3: a wall-clock budget; gate load broke it
 def test_credential_stall_is_bounded_by_the_deadline(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1508,6 +1511,7 @@ def test_credential_stall_is_bounded_by_the_deadline(
     assert not (home / "state" / mod.LOCK_NAME).exists()
 
 
+@pytest.mark.serial  # PE7b MEU-876 D3: a wall-clock budget; gate load broke it
 def test_credential_stall_after_lock_timeout_is_bounded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1743,3 +1747,489 @@ def test_detached_worker_reports_the_real_branch(
     assert f"Branch: {E13_BRANCH}" in body, body
     blob = (_all_bytes(home).decode("utf-8", errors="replace") + body).lower()
     assert OTHER_ADDR.lower() not in blob
+
+
+# ── MEU-1221: the quiet window and the subject tag ──────────────────────
+#
+# Every test below sends no real mail: the notify home sits under ``tmp_path``
+# with ``dry_run`` on, and the fixture ``_oi2_1221_no_smtp`` makes a call of
+# ``smtplib.SMTP`` or ``smtplib.SMTP_SSL`` raise. Each ``test_f2p_1221_*`` test
+# starts with the good call of the new verb or flag, so its failure text names
+# the reason ``argparse_exit_2`` while the verb or the flag is absent.
+
+
+def _oi2_1221_ids() -> tuple[str, str]:
+    """Two lower-case UUID sessions: the one that holds the window and another."""
+    return (
+        "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e",
+    )
+
+
+def _oi2_1221_time(t: float) -> str:
+    """The ISO-8601 UTC text with a ``Z`` that the window file holds."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+@pytest.fixture
+def _oi2_1221_no_smtp(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """NO_SMTP: a call of ``smtplib.SMTP`` or ``smtplib.SMTP_SSL`` raises and is counted."""
+    attempts: list[str] = []
+
+    def refuse(*args: object, **kw: object) -> None:
+        attempts.append("smtp")
+        raise AssertionError("no_smtp: a test opened an SMTP connection")
+
+    monkeypatch.setattr(smtplib, "SMTP", refuse)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", refuse)
+    return attempts
+
+
+def _oi2_1221_setup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shared: dict | None = None
+) -> tuple[types.ModuleType, Path]:
+    """Load the module on a notify home under ``tmp_path`` with ``dry_run`` on (no SMTP class is set here)."""
+    mod = _load(monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    _write_json(home / "notify.json", {"version": 1, **(shared or {})})
+    _write_json(home / "notify.local.json", _local(dry_run=True))
+    for name in ("AGENT_NOTIFY", "AGENT_NOTIFY_DRY_RUN", "AGENT_MODEL_REGISTRY_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENT_NOTIFY_HOME", str(home))
+    monkeypatch.setenv("AGENT_NOTIFY_SMTP_PASSWORD", PASSWORD)
+    monkeypatch.setattr(socket, "create_connection", _refuse)
+    monkeypatch.setattr(mod, "_spawn", lambda argv, creationflags, workdir=None: None)
+    monkeypatch.setattr(mod, "_cred_read", lambda target: None)
+    monkeypatch.setattr(mod, "_cred_write", lambda target, user, password: True)
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    monkeypatch.setattr(mod, "DELIVERY_MODE", "sync")
+    return mod, home
+
+
+def _oi2_1221_quiet(
+    mod: types.ModuleType, home: Path, session: str, minutes: int = 10
+) -> None:
+    """The good call of the ``quiet`` verb: the positive control of each test that needs a window."""
+    rc = mod.main(
+        ["quiet", "--home", str(home), "--session", session, "--minutes", str(minutes)]
+    )
+    assert rc == 0, f"argparse_exit_2: rc={rc}"
+
+
+def _oi2_1221_window(home: Path) -> Path:
+    return home / "state" / "quiet.json"
+
+
+def _oi2_1221_good_doc(session: str, t: float) -> dict[str, object]:
+    return {
+        "schema": "agent-notify-quiet/1",
+        "session": session,
+        "written_at": _oi2_1221_time(t),
+        "until": _oi2_1221_time(t + 600),
+    }
+
+
+def _oi2_1221_fault(home: Path, fault: str, session: str, t: float) -> None:
+    """Replace the window file by one that has the named fault."""
+    path = _oi2_1221_window(home)
+    doc = _oi2_1221_good_doc(session, t)
+    if fault == "expired":
+        doc.update(written_at=_oi2_1221_time(t - 1200), until=_oi2_1221_time(t - 600))
+    elif fault == "too_long":
+        doc.update(written_at=_oi2_1221_time(t - 60), until=_oi2_1221_time(t + 900))
+    elif fault == "future":
+        doc.update(written_at=_oi2_1221_time(t + 120), until=_oi2_1221_time(t + 720))
+    elif fault == "missing_key":
+        del doc["until"]
+    elif fault == "extra_key":
+        doc["note"] = "extra"
+    elif fault == "wrong_type":
+        doc["until"] = 1_800_000_600
+    if fault == "bad_json":
+        path.write_text("{", encoding="utf-8")
+    elif fault == "too_big":
+        path.write_text(json.dumps(doc) + " " * 5000, encoding="utf-8")
+    elif fault == "unreadable":
+        path.unlink()
+        path.mkdir()
+    else:
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _oi2_1221_hook_payload(kind: str, session: str, tmp_path: Path) -> dict:
+    """A hook payload: ``StopFailure`` or a ``Notification`` of the named type."""
+    payload: dict = {
+        "hook_event_name": "StopFailure" if kind == "StopFailure" else "Notification",
+        "session_id": session,
+        "cwd": str(_project(tmp_path)),
+    }
+    if kind == "StopFailure":
+        payload["error"] = "rate_limit"
+    else:
+        payload["notification_type"] = kind
+    return payload
+
+
+def test_f2p_1221_1_quiet_writes_the_window_and_clear_removes_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.1: the verb writes the four-key file and prints its line; ``--clear`` removes it."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    now = _clock(monkeypatch, mod)
+    session = _oi2_1221_ids()[0]
+    rc = mod.main(
+        ["quiet", "--home", str(home), "--session", session, "--minutes", "10"]
+    )
+    assert rc == 0, f"argparse_exit_2: rc={rc}"
+    out = capsys.readouterr().out.strip()
+    found = re.fullmatch(r"quiet_ok home=(.+) until=(\S+)", out)
+    assert found is not None, out
+    assert Path(found.group(1)).resolve() == home.resolve()
+    assert found.group(2) == _oi2_1221_time(now[0] + 600)
+    doc = json.loads(_oi2_1221_window(home).read_text(encoding="utf-8"))
+    assert doc == _oi2_1221_good_doc(session, now[0])
+    rc = mod.main(["quiet", "--home", str(home), "--clear"])
+    assert rc == 0
+    assert not _oi2_1221_window(home).exists()
+    assert capsys.readouterr().out.strip().startswith("quiet_cleared home=")
+    assert _oi2_1221_no_smtp == []
+
+
+def test_f2p_1221_1_a_bad_quiet_call_exits_2_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.1: minutes 0 and 16, a session that is no UUID and ``--clear`` with ``--session`` exit 2."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    _clock(monkeypatch, mod)
+    session = _oi2_1221_ids()[0]
+    _oi2_1221_quiet(mod, home, session)
+    assert mod.main(["quiet", "--home", str(home), "--clear"]) == 0
+    assert not _oi2_1221_window(home).exists()
+    bad_calls = [
+        ["--session", session, "--minutes", "0"],
+        ["--session", session, "--minutes", "16"],
+        ["--session", "sess-0001-aaaa-bbbb", "--minutes", "5"],
+        ["--session", session.upper(), "--minutes", "5"],
+        ["--session", session],
+        ["--minutes", "5"],
+        ["--clear", "--session", session],
+    ]
+    for args in bad_calls:
+        rc = mod.main(["quiet", "--home", str(home), *args])
+        assert rc == 2, (args, rc)
+        assert not _oi2_1221_window(home).exists(), args
+    assert _oi2_1221_no_smtp == []
+
+
+def test_f2p_1221_2_a_window_silences_a_rule_11_turn_end(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.2: a turn end of the session that holds the window, by rule 11, is skipped as ``quiet_waiting``."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    _clock(monkeypatch, mod)
+    session = _oi2_1221_ids()[0]
+    _oi2_1221_quiet(mod, home, session)
+    _stop(
+        mod, tmp_path, "The change is in place.", session=session, kind="no_active_plan"
+    )
+    assert _skip_line(home, "quiet_waiting")["class"] == "waiting"
+    assert "dry_run" not in _outcomes(home)
+    assert _emls(home) == []
+    assert _oi2_1221_no_smtp == []
+
+
+def test_f2p_1221_2_a_window_silences_an_idle_prompt_that_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.2: an ``idle_prompt`` (rule 3) of that session is skipped too, when ``events.idle_prompt`` is on."""
+    mod, home = _oi2_1221_setup(
+        monkeypatch, tmp_path, shared={"events": {"idle_prompt": True}}
+    )
+    _clock(monkeypatch, mod)
+    session = _oi2_1221_ids()[0]
+    _oi2_1221_quiet(mod, home, session)
+    payload = _oi2_1221_hook_payload("idle_prompt", session, tmp_path)
+    assert _hook(mod, monkeypatch, payload) == 0
+    assert _skip_line(home, "quiet_waiting")["class"] == "waiting"
+    assert "dry_run" not in _outcomes(home)
+    assert _emls(home) == []
+    assert _oi2_1221_no_smtp == []
+
+
+def test_p2p_1221_2_with_no_window_the_same_turn_end_is_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.2: the same note with no quiet file is sent (as today)."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    _clock(monkeypatch, mod)
+    session = _oi2_1221_ids()[0]
+    assert not _oi2_1221_window(home).exists()
+    _stop(
+        mod, tmp_path, "The change is in place.", session=session, kind="no_active_plan"
+    )
+    assert _outcomes(home).count("dry_run") == 1
+    assert "quiet_waiting" not in _outcomes(home)
+    assert len(_emls(home)) == 1
+    assert _oi2_1221_no_smtp == []
+
+
+def _oi2_1221_cases() -> dict[str, str]:
+    """Each case of AC-1221.3 with the class word that its email name must end with."""
+    return {
+        "rule10": "waiting",
+        "done": "done",
+        "decision": "decision",
+        "blocked": "blocked",
+        "error": "error",
+        "approval": "approval",
+        "other_session": "waiting",
+    }
+
+
+def _oi2_1221_fire(
+    mod: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: str,
+    holder: str,
+    other: str,
+) -> None:
+    """Make one note of the named case for the session that holds the window (or the other)."""
+    if case == "rule10":
+        _stop(mod, tmp_path, "Shall I go on?", session=holder, kind="no_active_plan")
+    elif case == "done":
+        _stop(
+            mod,
+            tmp_path,
+            "All rows are complete.",
+            session=holder,
+            kind="rows_complete",
+        )
+    elif case == "decision":
+        _stop(
+            mod,
+            tmp_path,
+            "Please rule on D-1.",
+            session=holder,
+            kind="released",
+            release_reason="human-gate",
+        )
+    elif case == "blocked":
+        _stop(
+            mod,
+            tmp_path,
+            "Still open.",
+            session=holder,
+            kind="open_rows",
+            decision="release",
+            open_rows=3,
+        )
+    elif case == "error":
+        payload = _oi2_1221_hook_payload("StopFailure", holder, tmp_path)
+        assert _hook(mod, monkeypatch, payload) == 0
+    elif case == "approval":
+        payload = _oi2_1221_hook_payload("permission_prompt", holder, tmp_path)
+        assert _hook(mod, monkeypatch, payload) == 0
+    else:
+        _stop(
+            mod,
+            tmp_path,
+            "The change is in place.",
+            session=other,
+            kind="no_active_plan",
+        )
+
+
+@pytest.mark.parametrize("case", sorted(_oi2_1221_cases()))
+def test_f2p_1221_3_other_notes_are_sent_while_a_window_holds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: str,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.3: rule 10, each other class and another session are sent as today inside a window."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    _clock(monkeypatch, mod)
+    holder, other = _oi2_1221_ids()
+    _oi2_1221_quiet(mod, home, holder)
+    _oi2_1221_fire(mod, monkeypatch, tmp_path, case, holder, other)
+    assert "quiet_waiting" not in _outcomes(home)
+    assert _outcomes(home).count("dry_run") == 1
+    emls = _emls(home)
+    assert len(emls) == 1
+    assert emls[0].name.endswith(f"-{_oi2_1221_cases()[case]}.eml"), emls[0].name
+    assert _oi2_1221_no_smtp == []
+
+
+def test_f2p_1221_3_send_waiting_is_sent_while_a_window_holds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.3: ``send --class waiting`` is a hand call and is never silenced."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    _clock(monkeypatch, mod)
+    _oi2_1221_quiet(mod, home, _oi2_1221_ids()[0])
+    monkeypatch.chdir(_project(tmp_path))
+    assert mod.main(["send", "--class", "waiting", "--text", "A waiting note."]) == 0
+    assert "quiet_waiting" not in _outcomes(home)
+    assert _outcomes(home).count("dry_run") == 1
+    assert _emls(home)[0].name.endswith("-waiting.eml")
+    assert _oi2_1221_no_smtp == []
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "expired",
+        "too_long",
+        "future",
+        "missing_key",
+        "extra_key",
+        "wrong_type",
+        "bad_json",
+        "too_big",
+        "unreadable",
+    ],
+)
+def test_f2p_1221_4_a_faulty_window_leaves_the_note_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fault: str,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.4: each fault of the window file fails open: the rule 11 note of the session is sent."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    now = _clock(monkeypatch, mod)
+    session = _oi2_1221_ids()[0]
+    _oi2_1221_quiet(mod, home, session)
+    _stop(mod, tmp_path, "The window holds.", session=session, kind="no_active_plan")
+    assert _outcomes(home).count("quiet_waiting") == 1
+    assert "dry_run" not in _outcomes(home)
+    _oi2_1221_fault(home, fault, session, now[0])
+    _stop(
+        mod, tmp_path, "The window is faulty.", session=session, kind="no_active_plan"
+    )
+    assert _outcomes(home).count("quiet_waiting") == 1, fault
+    assert _outcomes(home).count("dry_run") == 1, fault
+    assert len(_emls(home)) == 1
+    assert _oi2_1221_no_smtp == []
+
+
+def test_f2p_1221_5_the_subject_tag_replaces_the_class_word(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.5: ``send --subject-tag IDLE`` shows ``IDLE`` where the class word was."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    _clock(monkeypatch, mod)
+    monkeypatch.chdir(_project(tmp_path))
+    assert mod.main(["send", "--class", "done", "--text", "A plain note."]) == 0
+    rc = mod.main(
+        [
+            "send",
+            "--class",
+            "blocked",
+            "--text",
+            "A tagged note.",
+            "--subject-tag",
+            "IDLE",
+        ]
+    )
+    assert rc == 0, f"argparse_exit_2: rc={rc}"
+    by_class = {p.name.rsplit("-", 1)[1]: p for p in _emls(home)}
+    assert sorted(by_class) == ["blocked.eml", "done.eml"]
+    plain = _parse_eml(by_class["done.eml"])["Subject"].split(" | ")
+    tagged = _parse_eml(by_class["blocked.eml"])["Subject"]
+    assert plain[1] == "DONE"
+    assert tagged == " | ".join([plain[0], "IDLE", plain[2], plain[3]])
+    assert _oi2_1221_no_smtp == []
+
+
+def test_p2p_1221_5_without_the_flag_the_subject_is_todays_form(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.5: with no flag the subject is ``<prefix> <project> | <CLASS> | <branch> | <HH:MM>``."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    _clock(monkeypatch, mod)
+    monkeypatch.chdir(_project(tmp_path))
+    assert mod.main(["send", "--class", "blocked", "--text", "A plain note."]) == 0
+    subject = _parse_eml(_emls(home)[0])["Subject"]
+    assert SUBJECT_RE.match(subject), subject
+    assert subject.startswith("[agent] proj | BLOCKED | ")
+    assert _oi2_1221_no_smtp == []
+
+
+def test_f2p_1221_5_a_bad_subject_tag_exits_2_and_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.5: a lower-case tag and a tag of 13 letters exit 2; a tag of 12 letters is good."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    _clock(monkeypatch, mod)
+    monkeypatch.chdir(_project(tmp_path))
+    good = ["send", "--class", "blocked", "--text", "A tagged note."]
+    rc = mod.main([*good, "--subject-tag", "ABCDEFGHIJKL"])
+    assert rc == 0, f"argparse_exit_2: rc={rc}"
+    assert len(_emls(home)) == 1
+    for tag in ("idle", "ABCDEFGHIJKLM", "ID1E", ""):
+        assert mod.main([*good, "--text", f"Note {tag}", "--subject-tag", tag]) == 2, (
+            tag
+        )
+    assert len(_emls(home)) == 1
+    assert _oi2_1221_no_smtp == []
+
+
+def test_p2p_1221_6_the_fixture_refuses_every_smtp_class(
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.6: a call of ``smtplib.SMTP`` or ``smtplib.SMTP_SSL`` raises in the test."""
+    for name in ("SMTP", "SMTP_SSL"):
+        with pytest.raises(AssertionError, match="no_smtp"):
+            getattr(smtplib, name)("localhost", 25)
+    assert _oi2_1221_no_smtp == ["smtp", "smtp"]
+
+
+def test_p2p_1221_6_a_dry_run_send_records_dry_run_and_opens_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.6: the dry-run home records ``dry_run`` and opens no SMTP connection."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    monkeypatch.chdir(_project(tmp_path))
+    assert mod.main(["send", "--class", "done", "--text", "A dry-run note."]) == 0
+    assert _outcomes(home).count("dry_run") == 1
+    assert len(_emls(home)) == 1
+    assert _oi2_1221_no_smtp == []
+
+
+def test_p2p_1221_6_a_real_send_path_raises_in_the_test(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _oi2_1221_no_smtp: list[str],
+) -> None:
+    """AC-1221.6: with ``dry_run`` off, the send path reaches the SMTP call, which raises, so nothing is sent."""
+    mod, home = _oi2_1221_setup(monkeypatch, tmp_path)
+    _write_json(home / "notify.local.json", _local())
+    _clock(monkeypatch, mod)
+    _stop(mod, tmp_path, "All rows are complete.")
+    assert _oi2_1221_no_smtp != []
+    assert "sent" not in _outcomes(home)
+    assert _emls(home) == []

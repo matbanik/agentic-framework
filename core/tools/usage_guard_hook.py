@@ -7,8 +7,9 @@ The settings start this script through ``LAUNCHER`` of ``usage_guard.py``::
 Without a pause the hook ends at once and does not read its input. While a pause
 is on, it holds the tool call until the pause ends, the pause file goes away or
 the file becomes bad. Some calls pass at once: a command of the guard itself, the
-skill of the guard and each run that uses an API key. A headless run (``claude
--p``) cannot wait, so it gets a deny answer that stops the run.
+skill of the guard, the status receipt of the guard, the cron tools that set a
+wake and each run that uses an API key. A headless run (``claude -p``) cannot
+wait, so it gets a deny answer that stops the run.
 
 The hook fails open. Each error ends it with exit code 0 and no output, so a
 fault of the hook never stops a session. It uses only the standard library and
@@ -57,6 +58,14 @@ API_KEYS = (
 )
 ENTRYPOINT_KEY = "CLAUDE_CODE_ENTRYPOINT"
 HEADLESS_SIGN = "sdk-cli"
+
+# The wake of a session that waits for the end of a pause: the three cron tools,
+# the one tool search that loads them, and the read of the status receipt.
+CRON_TOOLS = frozenset({"CronCreate", "CronDelete", "CronList"})
+CRON_SELECT = re.compile(
+    r"select:Cron(?:Create|Delete|List)(?:,Cron(?:Create|Delete|List))*"
+)
+STATUS_RECEIPT = "usage-guard-status.txt"
 
 # A command of the guard: an optional ``rtk proxy``, the interpreter, an optional
 # ``-I``, the guard script, one verb, plain words and one optional redirect. No
@@ -213,11 +222,18 @@ def _skill_file(path: str) -> bool:
     return text == name or text.endswith(f"/{name}")
 
 
+def _status_receipt(path: str) -> bool:
+    """True when the last name of the path is the receipt of the guard status."""
+    return _plain(path).rsplit("/", 1)[-1] == _plain(STATUS_RECEIPT)
+
+
 def passes(call: Mapping[str, object], home: str) -> bool:
     """True for a call that runs while a pause is on.
 
     These are a command of the guard (``status``, ``pause``, ``resume`` and
-    ``read``), a read of the skill file of the guard and the skill call itself.
+    ``read``), a read of the skill file of the guard or of its status receipt,
+    the skill call itself, the three cron tools and the one tool search that
+    loads them.
     """
     tool = call.get("tool_name")
     args = call.get("tool_input")
@@ -226,9 +242,14 @@ def passes(call: Mapping[str, object], home: str) -> bool:
     if tool in SHELL_TOOLS:
         command = args.get("command")
         return isinstance(command, str) and _guard_command(command, home)
+    if tool in CRON_TOOLS:
+        return True
+    if tool == "ToolSearch":
+        query = args.get("query")
+        return isinstance(query, str) and CRON_SELECT.fullmatch(query) is not None
     if tool == "Read":
         path = args.get("file_path")
-        return isinstance(path, str) and _skill_file(path)
+        return isinstance(path, str) and (_skill_file(path) or _status_receipt(path))
     if tool == "Skill":
         return args.get("skill") == SKILL_NAME
     return False

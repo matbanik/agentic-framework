@@ -54,6 +54,8 @@ The hook lets these calls run while a pause is on:
 - A command of the guard with one of the verbs `status`, `pause`, `resume` and `read`.
 - A `Read` of this skill file.
 - A `Skill` call with the name `usage-guard`.
+- A `Read` of the status receipt `usage-guard-status.txt`.
+- The cron tools `CronCreate`, `CronDelete` and `CronList`, and a `ToolSearch` that selects only them.
 
 The command must have this exact form. Use no other words, no pipe and no second command.
 The hook holds a command with any other form.
@@ -78,8 +80,8 @@ rtk proxy <python> -I <guard-home>/usage_guard.py resume --home <guard-home> > {
 rtk proxy <python> -I <guard-home>/usage_guard.py read --home <guard-home> > {{RECEIPTS_DIR}}/usage-guard-read.txt 2>&1
 ```
 
-The hook also holds a `Read` of a receipt. Thus in a pause, the agent cannot read the output of these commands.
-In a pause, report the exit code and give the user the terminal command.
+The hook also holds a `Read` of a receipt, except the status receipt `usage-guard-status.txt`. Thus in a pause, the agent can read the status and the end of the pause, but not the output of the other commands.
+In a pause, read the status receipt, report the exit code of each other command and give the user the terminal command.
 When no pause is on, read the receipt as for each other command (`.agent/docs/commands.md`).
 
 ## Terminal commands

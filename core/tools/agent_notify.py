@@ -95,6 +95,18 @@ CRED_TARGET_PREFIX = "agent-notify:smtp:"
 KEYRING_SERVICE = "agent-notify:smtp"
 CRED_TYPE_GENERIC = 1
 CRED_PERSIST_LOCAL_MACHINE = 2
+# The quiet window: an orchestrator that is still working asks for a short
+# silence of the waiting notes of rules 3 and 11. The file is small, lives in
+# the state folder, and every fault in it leaves the email on (fail open).
+QUIET_FILE = "quiet.json"
+QUIET_SCHEMA = "agent-notify-quiet/1"
+QUIET_MAX_MIN = 15
+QUIET_FILE_MAX = 4096
+QUIET_RULES = (3, 11)
+SKEW_S = 60
+SESSION_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SUBJECT_TAG_RE = re.compile(r"[A-Z]{1,12}")
+_QUIET_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 EVENT_KEYS = ("stop", "permission_prompt", "idle_prompt", "stop_failure")
 SMTP_KEYS = ("host", "port", "starttls", "user", "timeout_s")
@@ -1063,7 +1075,9 @@ def _message(
     project = _WHITESPACE.sub("-", Path(cwd).name or "unknown")
     hhmm = _dt.datetime.fromtimestamp(t).strftime("%H:%M")
     prefix = cfg.get("subject_prefix")
-    subject = f"{prefix if isinstance(prefix, str) else '[agent]'} {project} | {str(note.get('class')).upper()} | {branch} | {hhmm}"
+    tag = note.get("subject_tag")
+    label = tag if isinstance(tag, str) else str(note.get("class")).upper()
+    subject = f"{prefix if isinstance(prefix, str) else '[agent]'} {project} | {label} | {branch} | {hhmm}"
     if test:
         subject += " (test)"
     sender = _str_or_none(cfg.get("from")) or ""
@@ -1216,6 +1230,61 @@ def _deliver_smtp(
     return result.get("outcome", "smtp_error"), result.get("error")
 
 
+# ── Quiet window ────────────────────────────────────────────────────────
+
+
+def _quiet_time(value: object) -> float | None:
+    """Epoch seconds of a strict ``YYYY-MM-DDTHH:MM:SSZ`` text, or None."""
+    if not isinstance(value, str) or len(value) != 20:
+        return None
+    try:
+        stamp = _dt.datetime.strptime(value, _QUIET_TIME_FORMAT)
+    except ValueError:
+        return None
+    return stamp.replace(tzinfo=_dt.timezone.utc).timestamp()
+
+
+def _quiet_until(ctx: _Ctx, note: dict[str, object], now: float) -> str | None:
+    """The ``until`` text when a quiet window silences this note, else None.
+
+    Only a ``waiting`` note of rule 3 or 11 is ever silenced, and only by a
+    window written for the same session. Every fault of the file (missing,
+    large, not JSON, wrong keys or types, a future start, a window longer than
+    ``QUIET_MAX_MIN``, an ended window) returns None, so the email is sent.
+    """
+    if note.get("class") != "waiting" or note.get("rule") not in QUIET_RULES:
+        return None
+    try:
+        with (ctx.state / QUIET_FILE).open("rb") as fh:
+            raw = fh.read(QUIET_FILE_MAX + 1)
+        if len(raw) > QUIET_FILE_MAX:
+            return None
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict) or set(doc) != {
+        "schema",
+        "session",
+        "written_at",
+        "until",
+    }:
+        return None
+    session = doc["session"]
+    if doc["schema"] != QUIET_SCHEMA or not isinstance(session, str):
+        return None
+    if session != note.get("session"):
+        return None
+    written = _quiet_time(doc["written_at"])
+    until = _quiet_time(doc["until"])
+    if written is None or until is None:
+        return None
+    if written > now + SKEW_S or now >= until:
+        return None
+    if not 0 <= until - written <= QUIET_MAX_MIN * 60:
+        return None
+    return str(doc["until"])
+
+
 # ── Delivery pipeline ───────────────────────────────────────────────────
 
 
@@ -1242,6 +1311,17 @@ def _process(
         if _block(cfg, "classes").get(cls) is False:
             return _skip(
                 ctx, note, "class_disabled", f"classes.{cls}", False, cls, None
+            )
+        until = _quiet_until(ctx, note, _now())
+        if until is not None:
+            return _skip(
+                ctx,
+                note,
+                "quiet_waiting",
+                "quiet",
+                until,
+                note.get("rule"),
+                f"{QUIET_MAX_MIN * 60}s",
             )
     dry = (
         dry_flag
@@ -1590,7 +1670,77 @@ def _cmd_send(args: argparse.Namespace) -> int:
         cls=args.cls,
         rule=None,
     )
+    if args.subject_tag is not None:
+        note["subject_tag"] = args.subject_tag
     _process(ctx, note, dry_flag=args.dry_run, workdir=_workdir(payload))
+    return 0
+
+
+def _quiet_session(value: str) -> str:
+    if not SESSION_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError("session must be a lower-case UUID")
+    return value
+
+
+def _quiet_minutes(value: str) -> int:
+    if not (value.isascii() and value.isdigit()):
+        raise argparse.ArgumentTypeError("minutes must be an integer")
+    minutes = int(value)
+    if not 1 <= minutes <= QUIET_MAX_MIN:
+        raise argparse.ArgumentTypeError(f"minutes must be 1 to {QUIET_MAX_MIN}")
+    return minutes
+
+
+def _subject_tag(value: str) -> str:
+    if not SUBJECT_TAG_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError("subject tag must be 1 to 12 capital letters")
+    return value
+
+
+def _cmd_quiet(args: argparse.Namespace) -> int:
+    """Write or clear the quiet window of the notify home (see ``_quiet_until``)."""
+    given = args.session is not None or args.minutes is not None
+    if args.clear and given:
+        print("quiet: --clear takes no --session and no --minutes", file=sys.stderr)
+        return 2
+    if not args.clear and (args.session is None or args.minutes is None):
+        print("quiet: --session and --minutes are required", file=sys.stderr)
+        return 2
+    ctx = _open(args.home)
+    if ctx is None:
+        print("quiet_skip:no_notify_home")
+        return 0
+    path = ctx.state / QUIET_FILE
+    try:
+        ctx.state.mkdir(parents=True, exist_ok=True)
+        if args.clear:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+            print(f"quiet_cleared home={ctx.home}")
+            return 0
+        now = _now()
+        until = _iso(now + args.minutes * 60)
+        doc = {
+            "schema": QUIET_SCHEMA,
+            "session": args.session,
+            "written_at": _iso(now),
+            "until": until,
+        }
+        if not _lock_acquire(ctx.state, LOCK_WAIT_S):
+            print("quiet_failed:lock_busy", file=sys.stderr)
+            return 1
+        tmp = ctx.state / f"{QUIET_FILE}.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(json.dumps(doc), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            _lock_release(ctx.state)
+    except OSError as exc:
+        print(f"quiet_failed:{type(exc).__name__}", file=sys.stderr)
+        return 1
+    print(f"quiet_ok home={ctx.home} until={until}")
     return 0
 
 
@@ -1736,6 +1886,21 @@ def _parser() -> argparse.ArgumentParser:
     send = sub.add_parser("send", parents=[common], help="send one message by hand")
     send.add_argument("--class", dest="cls", choices=STOP_CLASSES, required=True)
     send.add_argument("--text", required=True)
+    send.add_argument(
+        "--subject-tag",
+        dest="subject_tag",
+        type=_subject_tag,
+        default=None,
+        help="capital letters shown in the subject in place of the class",
+    )
+    quiet = sub.add_parser(
+        "quiet",
+        parents=[common],
+        help="silence the waiting notes of one session for a few minutes",
+    )
+    quiet.add_argument("--session", type=_quiet_session, default=None)
+    quiet.add_argument("--minutes", type=_quiet_minutes, default=None)
+    quiet.add_argument("--clear", action="store_true", help="remove the quiet window")
     sub.add_parser(
         "test-send", parents=[common], help="send one test message, even when disabled"
     )
@@ -1755,6 +1920,7 @@ _ACTIONS = {
     "hook": _cmd_hook,
     "deliver": _cmd_deliver,
     "send": _cmd_send,
+    "quiet": _cmd_quiet,
     "test-send": _cmd_test_send,
     "setup": _cmd_setup,
     "status": _cmd_status,

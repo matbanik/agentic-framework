@@ -64,3 +64,21 @@ uv run python tools/orch.py campaign-stop --db <store> --repo . --campaign <id> 
    workflow does not give it.
 5. A verb that refuses prints one line and changes nothing. Read the line, fix the cause and
    run the verb again with a new key.
+
+## Quota hold wake
+
+A quota hold stops most commands. The usage-guard skill lists the few commands that still pass.
+This section tells the orchestrator how to wake when a hold ends.
+
+1. Before you end a turn, run the `status --json` command of the usage-guard skill. Use the
+   exact form of the skill (§Commands that run in a pause). The hook lets this form pass during
+   a hold. The form writes the receipt `usage-guard-status.txt`.
+2. Read that receipt with `Read`.
+3. If `pause_end_at` has a value, it is a time in Unix seconds. Load the cron tools with
+   `ToolSearch` and the query `select:CronCreate`. Make one `CronCreate` one-shot
+   (`recurring: false`) at `pause_end_at` plus 2 minutes, in local time.
+4. In the last line of the turn, name the hold and its end.
+5. At the wake, read the status again the same way before you do any work.
+
+Never make a repeating poll. A wake gives no permission. Each approval gate of the project stays
+in force.
