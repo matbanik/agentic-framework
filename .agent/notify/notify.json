@@ -22,7 +22,7 @@
     "timeout_s": 5
   },
   "subject_prefix": "[agent]",
-  "excerpt_chars": 600,
+  "excerpt_chars": 2000,
   "min_gap_s": 300,
   "dedupe_window_s": 120,
   "auth_backoff_s": 1800,
