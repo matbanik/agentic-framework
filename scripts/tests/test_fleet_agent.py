@@ -2243,6 +2243,70 @@ def test_ac34_a_secret_named_file_is_refused_and_nothing_is_sent(running_rig):
     assert_nothing_sent(running_rig, collect(running_rig), "snapshot_secret_risk:deploy.pem", before, sent)
 
 
+# AO9 FW_DIFF (KI FLEET-SNAPSHOT-CREDENTIALS-NAME-REFUSES-ZORIVEST): agent start --allow-path, as run --allow-path does
+
+
+def credentials_named_file(rig: AgentRig, path: str) -> None:
+    """A file in the rig's repo whose name the secret-name rule refuses and whose content holds no secret."""
+    target = rig.repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("a note, not a secret\n", encoding="utf-8")
+
+
+def test_agent_start_allow_path_passes_an_exact_path_and_collect_keeps_it(agent_rig):
+    agent_rig.run_member()
+    credentials_named_file(agent_rig, "docs/x-credentials.md")
+    r = agent_rig.start()
+    assert (r.returncode, r.stderr.strip()) == (2, "snapshot_secret_risk:docs/x-credentials.md")
+    r = agent_rig.start("--allow-path", "docs/x-credentials.md")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (agent_rig.slot() / "docs" / "x-credentials.md").is_file()
+    reader = read_bundle(agent_rig, collected(agent_rig))
+    assert "docs/x-credentials.md" in run_git(reader, "ls-tree", "-r", "--name-only", "snap").splitlines()
+
+
+def test_agent_start_allow_path_lets_only_the_named_path_through(agent_rig):
+    agent_rig.run_member()
+    credentials_named_file(agent_rig, "docs/x-credentials.md")
+    credentials_named_file(agent_rig, "aws_credentials.txt")
+    before = (agent_rig.hub.rows(), blobs(agent_rig))
+    r = agent_rig.start("--allow-path", "docs/x-credentials.md")
+    assert (r.returncode, r.stderr.strip()) == (2, "snapshot_secret_risk:aws_credentials.txt")
+    assert (agent_rig.hub.rows(), blobs(agent_rig)) == before
+    assert not agent_rig.folder().exists()
+
+
+def test_agent_start_allow_path_refuses_an_unknown_path_and_sends_nothing(agent_rig):
+    agent_rig.run_member()
+    before = (agent_rig.hub.rows(), blobs(agent_rig))
+    r = agent_rig.start("--allow-path", "docs/none-credentials.md")
+    assert (r.returncode, r.stderr.strip()) == (2, "allow_path_unknown:docs/none-credentials.md")
+    assert (agent_rig.hub.rows(), blobs(agent_rig)) == before
+    assert not agent_rig.folder().exists()
+
+
+def test_agent_collect_allows_only_the_paths_that_the_start_named(agent_rig):
+    agent_rig.run_member()
+    credentials_named_file(agent_rig, "docs/x-credentials.md")
+    r = agent_rig.start("--allow-path", "docs/x-credentials.md")
+    assert r.returncode == 0, r.stdout + r.stderr
+    (agent_rig.slot() / "job-credentials.txt").write_text("x\n", encoding="utf-8")
+    before, sent = slot_state(agent_rig), blobs(agent_rig)
+    assert_nothing_sent(agent_rig, collect(agent_rig), "snapshot_secret_risk:job-credentials.txt", before, sent)
+
+
+def test_agent_start_allow_paths_is_a_list_of_texts_on_a_start_only(agent_hub):
+    for value in ("docs/x-credentials.md", [5], [""], ["  "], [None], {"a": 1}, None, True):
+        env = agent_env("start", allow_paths=value)
+        assert post_agent(agent_hub, env) == refused("bad_agent_body:allow_paths"), value
+    assert post_agent(agent_hub, agent_env("start", allow_paths=[])) == REFUSED_NOTHING
+    assert post_agent(agent_hub, agent_env("start", allow_paths=["docs/x-credentials.md", "deploy.pem"])) == REFUSED_NOTHING
+    assert post_agent(agent_hub, agent_env("start", "codex", allow_paths=["docs/x-credentials.md"])) == REFUSED_NOTHING
+    for action in ("status", "message", "stop", "resume", "collect", "drop"):
+        env = agent_env(action, allow_paths=["docs/x-credentials.md"])
+        assert post_agent(agent_hub, env) == refused("bad_agent_body:unknown_field:allow_paths"), action
+
+
 @pytest.mark.parametrize("view", ACTIVE_VIEWS)
 def test_ac34_an_active_run_is_not_collected(running_rig, view):
     (running_rig.slot() / "new.txt").write_text("new\n", encoding="utf-8")

@@ -143,12 +143,13 @@ AGENT_BODY_FIELDS = {
     "collect": ("run", "action"),
     "drop": ("run", "action"),
 }
-AGENT_START_OPTIONAL = ("timeout_sec", "model", "effort")
+AGENT_START_OPTIONAL = ("timeout_sec", "model", "effort", "allow_paths")
 AGENT_CLAUDE_REQUIRED = ("segment_cap_usd", "run_cap_usd")
 AGENT_CLAUDE_OPTIONAL = ("allowed_tools", "allow_codex")
 AGENT_ACTIONS = tuple(AGENT_BODY_FIELDS)
 QUOTE_ACTIONS = ("start", "resume")
 AGENT_CLIS = ("claude", "codex")
+ALLOW_PATHS_FILE = "allow_paths.json"
 AGENT_MESSAGE_KINDS = ("info", "query", "stop-after-row")
 AGENT_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 AGENT_SHELLS = ("cmd", "powershell", "pwsh", "sh", "bash", "claude", "codex", "cs" + "wap")
@@ -677,6 +678,7 @@ AGENT_FIELD_CHECKS = {
     "run_cap_usd": is_positive_number,
     "allow_codex": lambda v: type(v) is bool,
     "allowed_tools": lambda v: isinstance(v, list) and all(isinstance(e, str) and not agent_tool_refused(e) for e in v),
+    "allow_paths": lambda v: isinstance(v, list) and all(is_text(e) for e in v),
 }
 
 
@@ -2179,6 +2181,8 @@ def agent_task_body(args) -> dict:
         body["cli"] = args.cli
         options = (*AGENT_START_OPTIONAL, *AGENT_CLAUDE_REQUIRED, *AGENT_CLAUDE_OPTIONAL)
         body.update({name: getattr(args, name) for name in options if getattr(args, name) not in (None, False)})
+        if "allow_paths" in body:
+            body["allow_paths"] = list(dict.fromkeys(body["allow_paths"]))
     return body
 
 
@@ -2194,7 +2198,7 @@ def cmd_agent(args) -> int:
         env["start_quote"] = args.quote
     # With no words the hub refuses the task, so no snapshot is made or uploaded for it.
     if args.action == "start" and is_text(args.quote):
-        refs, data = make_snapshot(Path(args.repo), task)
+        refs, data = make_snapshot(Path(args.repo), task, allow=tuple(env["body"].get("allow_paths", ())))
         api(client, "PUT", f"/v1/blobs/{refs['bundle']}", raw=data)
         env["refs"] = refs
     api(client, "POST", "/v1/tasks", env)
@@ -2879,6 +2883,10 @@ def run_folder(client: Client, task: dict, folder: Path):
     try:
         fetch_snapshot(client, task, building / "slot")
         (building / "base").write_text(task["refs"]["commit"], encoding="utf-8")
+        # Kept for agent_collect, which snapshots the slot again and meets the same allowed paths in its history.
+        # Not in manifest.json: the credits schema owns that file.
+        if task["body"].get("allow_paths"):
+            (building / ALLOW_PATHS_FILE).write_text(json.dumps(task["body"]["allow_paths"]), encoding="utf-8")
         yield building
         building.rename(folder)
     finally:
@@ -3147,13 +3155,25 @@ def slot_identity(slot: Path, base: str) -> tuple[str, str]:
     return name, email
 
 
+def stored_allow_paths(folder: Path) -> tuple[str, ...]:
+    """The paths that the run's start allowed past the secret-name rule, or none when it allowed none."""
+    try:
+        stored = json.loads((folder / ALLOW_PATHS_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ()
+    if not (isinstance(stored, list) and all(is_text(path) for path in stored)):
+        raise Refuse("allow_paths_bad")
+    return tuple(stored)
+
+
 def agent_collect(client: Client, task: dict) -> dict:
     """Snapshot a stopped job's slot, as its base commit's author, and upload it for fleet.py result."""
     folder = agent_folder(task["body"]["run"])
     if job_active(client, task):
         raise Refuse("run_active")
     base = (folder / "base").read_text(encoding="utf-8").strip()
-    refs, data = make_snapshot(folder / "slot", task["task_id"], slot_identity(folder / "slot", base))
+    allow = stored_allow_paths(folder)
+    refs, data = make_snapshot(folder / "slot", task["task_id"], slot_identity(folder / "slot", base), allow=allow)
     member_call(client, "PUT", f"/v1/blobs/{refs['bundle']}", raw=data)
     (folder / "collected").write_text(json.dumps(refs), encoding="utf-8")
     return {"state": "completed", **refs, "base": base}
@@ -3343,6 +3363,11 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--cli", choices=AGENT_CLIS, default="claude")
     start.add_argument("--allowed-tool", dest="allowed_tools", action="append")
     start.add_argument("--allow-codex", action="store_true")
+    start.add_argument(
+        "--allow-path", dest="allow_paths", action="append", metavar="PATH",
+        help="An exact path of the snapshot or its history that the secret-name rule lets through for this job, "
+        "at the start and at each collect; repeatable. The rule reads names only, so the file must hold no secret",
+    )
     start.add_argument("--segment-cap-usd", type=float)
     start.add_argument("--run-cap-usd", type=float)
     start.add_argument("--timeout-sec", type=int)
