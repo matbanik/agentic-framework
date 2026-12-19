@@ -1,0 +1,100 @@
+{
+ "base": "2122029",
+ "patch": "e87e530f8699ca1a5821619e4121acb768d6613b588e5805fdc388beefb3bc35",
+ "packages": {
+  "WP-2": {
+   "core/.agent/roles/orchestrator.md": {
+    "before": "fe42c18cfd4f7be6115fbd7165e8244f001408368fe31a481f8a32e8cafc8b4f",
+    "after": "b224dc63c1fef2ce055ee2679d791623790e846aa5e2db2c09cdeeed5746ebf9"
+   },
+   "core/.agent/workflows/execution-session.md": {
+    "before": "cb876dfcb3c3fd94ddb14aed306efdb1b178eb58718b0231a75a432fc97d35d8",
+    "after": "d7fd3772c91774688722947457e60aa7f74dcee834eb201aadc6d16df76f7737"
+   },
+   "core/.agent/workflows/pre-build-research.md": {
+    "before": "c3ad0e596703ed9ec33f27594753c24d9586f078ac63ab8b1728ec1f29cddcfa",
+    "after": "ae53f3d15f5e902241bcbb9af9b499c1b7a834dba8f181ae1686519fab8cb9a1"
+   },
+   "core/MANIFEST.md": {
+    "before": "1905cfb652cd0c08e39a8e0148356c8d90bcde232ee75621b847a4ba81758f73",
+    "after": "084cdd88621e4bf4f5e71f924d44623fe26e683cd1afed05b562183eb7a247c0"
+   },
+   "core/tools/tests/test_orch_store.py": {
+    "before": "f72aa0385b505036f2771fbd9a73d2a1d4fd9fc66a9a19e7a8f35d6c83014e5b",
+    "after": "dccc3efda634f27d27621ca5f8e696e77dffb4dc6f99e7b2b9220a4a94c189cc"
+   },
+   "scripts/refcheck.py": {
+    "before": "4e3c569533e36c7f8be60cb757f3e078de76ff62a6073b67a70b1e0c7aec30cf",
+    "after": "2b3420d3ae58872608c26b1d324d25454f1a57bb0e2456e744278da35ef23249"
+   }
+  },
+  "WP-3": {
+   "core/.agent/docs/agentic-methodology.md": {
+    "before": "6d92ada61d21392cbe2350752ac89e4b6d38983bcec027f635c0bfdb401663d4",
+    "after": "4c4630dfb1821ee3d41342614fdec57af320cc2e4abf183e48b9b705837bd5e8"
+   },
+   "core/.agent/docs/commands.md": {
+    "before": "ebbbb8471a0501c5e63ae4816b3f53588ff1d37c621ef2039358308fcca44f4c",
+    "after": "51cc496481dcf915b051c5cb497eb354c1ffcf45bde73965434211afd7dcbe07"
+   },
+   "core/.agent/docs/development-lifecycle.md": {
+    "before": "81aca4f3a7341ac62dccbef5baab7fbbe5a19ad86e17089ed2dd86007fb6e706",
+    "after": "a619e9633fadc42c02ec0f6029721abae4e32a76aa8bc43843f6b7f8cebfa656"
+   },
+   "core/.agent/docs/emerging-standards.md": {
+    "before": "fb0648b2c67e2651a724d2a695b7ce462f82c13246e04e87d150bf3f6e95229c",
+    "after": "4de78a8b1ceba8dda7b396f57f376ddd76024d447aa595bb02468b8e4bbc73f2"
+   },
+   "core/.agent/docs/testing-strategy.md": {
+    "before": "5f0ebc6229caf0b205e12af498f86524f6e2d61c4e16858d13e2245cfef2da9f",
+    "after": "340174f1bb1ce7f48e2531266468c86da4aa7b72981b82070009a4d3d96fbe1b"
+   }
+  },
+  "WP-4": {
+   "README.md": {
+    "before": "3888293066efaa9635cad8926bea7c58afcb9ef4899c83db0854e3c6382f63f2",
+    "after": "828dcce0c7d5f762f3d385ca502d7d4d5cdcda5888152f704fc9fe1d65096bc2"
+   },
+   "core/.agent/skills/pre-handoff-review/SKILL.md": {
+    "before": "3b56bd960a925fe09583a26a10106d4e2e0b58619c4ff8b52eee6af3d54de605",
+    "after": "93895d050bd825a1dcbe24a81936a6f20e509f1e39b955897370673e4f611051"
+   },
+   "core/.agent/workflows/create-plan.md": {
+    "before": "954dc12e739793c96770e34aa384db8812f88efc051bf49bd27a2a11f2429ee4",
+    "after": "b7339c8188564a3b2b21ecbcb4e18f4a48208ee61e6e5a73e1c65e4b92618629"
+   },
+   "core/.agent/workflows/execution-corrections.md": {
+    "before": "9526846817155f1fb0b3d1349a1f0327cafe8a221757fec0b634161f5a10c2ef",
+    "after": "9f419595db439c93145208079146538f4dbe2fbd74df2ee2273b136419330f10"
+   },
+   "core/.agent/workflows/execution-critical-review.md": {
+    "before": "36e5288442a1da22e0292344e82f13cf430d6494988980efcde030cac03fdb18",
+    "after": "98c095edb989b33eaceb2876093ca65fbdf9625a68d09a9da2854c1714c01e15"
+   },
+   "core/.agent/workflows/next-project.md": {
+    "before": "3d6b27aff52f277d389e86ddf21a23d561f49e77cbc15a80224b091e31d1979c",
+    "after": "b8086f081b90a2712836722f43cb1317db8832a73e12095f372d2c008ca271dd"
+   },
+   "core/.agent/workflows/plan-corrections.md": {
+    "before": "ea48b0a14a991f7e730e82bb9911fafb07a7027f283f051e342353f54c3e1192",
+    "after": "02a39cbb8c174b2242d542675d396e3c6202cd40a87a77f8c2136e5da1551259"
+   },
+   "core/.agent/workflows/plan-critical-review.md": {
+    "before": "9c48eb6c7271cdcf19472b517ebe015fbaf93c903a00d588285278964909193c",
+    "after": "2910cd770b5cf7628e11e97eb9982e3e17e6580f314392cc6bdcd8fdb560b74e"
+   },
+   "core/.agent/workflows/validation-review.md": {
+    "before": "c5b939abc6022d00893013efb2086ec710efc7aca62a2ce16be43026e5e7d41c",
+    "after": "f892a4fa4cc9e86a860f95f0fb8febc0b9508e8e6a8f334a7a9789508d12f9db"
+   },
+   "core/templates/PLAN-TEMPLATE.md": {
+    "before": "71f133b69726be4fcce58a5b2d63511d85a87e6d82877a7f48bcd5ea5a54b7fe",
+    "after": "e58044a987df1fcdd8aaecc130999ce997b439a5462a5ca95d482b3bc004d95d"
+   },
+   "core/templates/TASK-TEMPLATE.md": {
+    "before": "2a1402ddce37f6c105573238c084b76375077476c8036d42fbd83345dd7dda1c",
+    "after": "53db256b5e19f14ea40db211fbc42273a46d2c78523efd60bfcb132472c2a588"
+   }
+  }
+ }
+}
