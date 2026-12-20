@@ -83,3 +83,5 @@ Adopter: replace this paragraph with your architecture/dependency boundary and t
 ## Instructions and Tools
 
 Use [.agent/docs/commands.md](.agent/docs/commands.md) for workflow/role/skill/tool discovery; load detail on demand. Read `.agent/docs/emerging-standards.md` before relevant MCP/GUI/TUI work. The process map is [.agent/docs/development-lifecycle.md](.agent/docs/development-lifecycle.md). Update `.agent/schemas/registry.yaml` and backlinks when consolidating headings. Optional hooks require explicit installation/testing; an interruption guard does not establish DONE.
+
+planted-pin: claude-fable-5-2

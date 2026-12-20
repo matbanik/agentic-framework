@@ -226,7 +226,7 @@ SUPERSEDES: docs/execution/reflections/2026-11-15-usb-kit-usability-reflection.m
 ## Next Day Outline
 
 1. The human decides on the commit of this work, and separately on the commit of the watchdog fix.
-2. In the originating repository: add the ten changed files to the list of accepted differences, so that a later sync does not bring the old text back.
+2. In the originating repository: add the ten changed files to the list of accepted differences, so that the drift check does not report them as drift. (Corrected after closeout: the list does not affect the sync tool. In a dry run on 2026-12-19 the sync would have overwritten none of the ten.)
 3. Small follow-up in `core/.agent/docs/emerging-standards.md`: F-002 (the severity of the part of G21 that came from UX1) and F-003 (hide decorative symbols from assistive technology).
 4. Follow-up in `core/tools/validate_closeout_artifacts.py`: read the findings of every round, and find the plan of a reflection in this repository. In `core/tools/reflection_facts.py`: repair the time buckets and the commit count.
 5. The rules above, for the human to accept or to refuse.
