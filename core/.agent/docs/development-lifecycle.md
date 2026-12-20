@@ -348,7 +348,7 @@ When a reviewer CLI hits a rate limit, the [Rate-Limit Fallback Protocol](https:
    - Update MEU registry
    - Update BUILD_PLAN.md
    - Run full regression
-   - OpenAPI drift check (if API modified)
+   - API spec check, if an input of the spec changed (`emerging-standards.md`, G8)
 
 ### Key Files & Workflows
 
@@ -661,10 +661,10 @@ flowchart LR
 | Source | When | Example |
 |--------|------|---------|
 | Implementation (Phase 6) | Agent encounters unexpected behavior | `[API-MISTAKE-PERSIST]` — endpoints return 501, persistence not wired |
-| Validation Review (Phase 5/7) | External reviewer finds gaps in implementation | `[MCP-TAX-SCAN-DOC]` — tool description doesn't clarify per-action params |
+| Validation Review (Phase 5/7) | External reviewer finds gaps in implementation | `[TOOL-SCAN-DOC]` — tool description doesn't clarify per-action params |
 | Registered D6 quality checks | Periodic functional testing from PROFILE D6 | Adopter-named command and receipt |
-| User Reports | Human discovers UX/bug issue | `[GUI-SCREENSHOT-NO-INDICATOR]` — no image count in trade list |
-| Session Reflection (Phase 8) | Post-session analysis surfaces patterns | `[TAX-HARDCODED-IRS]` — IRS constants hardcoded in source |
+| User Reports | Human discovers UX/bug issue | `[GUI-SCREENSHOT-NO-INDICATOR]` — no image count in the record list |
+| Session Reflection (Phase 8) | Post-session analysis surfaces patterns | `[RULES-HARDCODED]` — regulatory constants hardcoded in source |
 
 #### How Issues Become MEUs
 
@@ -722,7 +722,7 @@ Active → (triage) → MEU-NEW → (plan) → (implement) → (validate) → Re
 
 #### How Standards Are Discovered
 
-Standards emerge from **real incidents** — never invented speculatively. Each standard includes:
+Standards emerge from **real incidents** — never invented speculatively. A standard that ships holds its rule and its home, because its incident belongs to another project. Each standard that your project adds includes:
 - **Origin**: the session date and exact incident that surfaced it
 - **Bad example**: what went wrong
 - **Good example**: the correct approach
@@ -730,11 +730,8 @@ Standards emerge from **real incidents** — never invented speculatively. Each 
 
 | Discovery Source | Example Standard |
 |-----------------|-----------------|
-| Bug fix during implementation | [G6 — Field Name Contracts](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md) — UI used wrong API field names |
-| Validation review finding | [M1 — Schema Field Parity](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md) — Zod stripped undeclared fields |
-| User feedback | [G3 — Server-Side Search](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md) — "this app will have THOUSANDS of trades" |
-| UX research session | [UX1 — Segmented Buttons](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md) — NNG/IxDF research on mutually exclusive controls |
-| Security audit | [M3 — Destructive Tool Gate](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md) — missing confirmation on delete tools |
+| Bug fix during implementation | G19 — a fix was started before a test reproduced the bug |
+| Validation review finding | G25 — each surface returned success, and one was empty |
 
 #### How Standards Are Enforced
 
@@ -744,31 +741,13 @@ Session discovers pattern → Log in emerging-standards.md → Future /create-pl
 
 1. **During planning** (`/create-plan`): Agent scans applicable standards and adds matching ones as subtasks in the implementation plan
 2. **During review** (`/plan-critical-review`, `/execution-critical-review`): external reviewer verifies all applicable standards were followed — standard IDs are referenced in findings
-3. **During corrections** (`/plan-corrections`, `/execution-corrections`): Findings reference standard IDs (e.g., "violates G8 — OpenAPI spec regen")
-
-#### Standard Categories (Current)
-
-> [!NOTE]
-> Categories below match the `##` section headings in [emerging-standards.md](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md). There is one known duplicate ID (`G20` appears in both "GUI Element System Decisions" and "Test Infrastructure Standards").
-
-| Section (`##` heading) | Standards | Count |
-|------------------------|-----------|-------|
-| MCP Tool Standards | M1–M7 | 7 |
-| GUI Standards | G1–G11 | 11 |
-| Pagination Standards | P1 | 1 |
-| Date & Time Formatting | DT1–DT2 | 2 |
-| GUI Element System Decisions | UX1–UX3, G12–G17, G20–G22 | 12 |
-| E2E Testing Standards | E1 | 1 |
-| Test Infrastructure Standards | G18–G19, G23, G20†, G24–G28 | 9 |
-| **Total** | | **43** |
-
-*† G20 "Corrections Agent Must Not Self-Approve" is a duplicate ID (also used for "Confirmation Dialogs" in GUI Element System Decisions). Should be renumbered in a future cleanup.*
+3. **During corrections** (`/plan-corrections`, `/execution-corrections`): Findings reference standard IDs (e.g., "violates G36 — no silent test guards")
 
 #### Key Files
 
 | File | Purpose |
 |------|---------|
-| [`.agent/docs/emerging-standards.md`](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md) | Living standards reference (36+ standards) |
+| [`.agent/docs/emerging-standards.md`](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md) | Living standards reference |
 | [`.agent/workflows/plan-critical-review.md`](https://{{REPO_URL}}/blob/main/.agent/workflows/plan-critical-review.md) | Standards checked during plan review |
 | [`.agent/workflows/execution-critical-review.md`](https://{{REPO_URL}}/blob/main/.agent/workflows/execution-critical-review.md) | Standards checked during impl review |
 
@@ -776,8 +755,8 @@ Session discovers pattern → Log in emerging-standards.md → Future /create-pl
 
 > Both mechanisms are fully transferable:
 > - **Known issues**: Any project benefits from structured issue tracking → triage → MEU generation. The classification taxonomy (MEU-NEW, MEU-EXPAND, etc.) is project-agnostic. Only the issue template fields may need domain customization.
-> - **Emerging standards**: Start with an empty `emerging-standards.md` and grow it organically as patterns are discovered. The enforcement mechanism (checked during `/create-plan` and `/critical-review`) works for any project with a plan/review workflow.
-> - The key insight is that these are **not bureaucratic checklists** — they are **institutional memory** derived from real incidents. Each standard has a story (origin + bad example + good example) that makes it memorable and enforceable.
+> - **Emerging standards**: Keep the process standards that ship, and grow `emerging-standards.md` organically as patterns are discovered. The enforcement mechanism (checked during `/create-plan` and `/critical-review`) works for any project with a plan/review workflow.
+> - The key insight is that these are **not bureaucratic checklists** — they are **institutional memory** derived from real incidents. Each standard that the project adds has a story (origin + bad example + good example) that makes it memorable and enforceable.
 
 ---
 
@@ -806,8 +785,8 @@ Delegating to the `builder` class is only safe if the instruction set is **model
 
 | Layer | Change | Effect |
 |-------|--------|--------|
-| **Deterministic enforcement** | `@vitest/eslint-plugin` added to the test-file override: `vitest/no-disabled-tests: error`, `no-focused-tests: error`, `expect-expect: warn` | A lint *blocks* `test.skip`/`.only`/`.todo` in unit tests — worth more than prose in six docs |
-| **Canonical standards** ([`emerging-standards.md`](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md)) | **G36 — No Silent Test Guards** (🔴) and **G37 — userEvent over fireEvent** (🟡), full rule + examples living in one place only | Reviewer-enforced for the cases lint can't reach (conditional early-returns, E2E skips, fireEvent — `testing-library/prefer-user-event` is *not* installed, so G37 stays reviewer-detected) |
+| **Deterministic enforcement** | In the originating project, `@vitest/eslint-plugin` added to the test-file override (the package ships no lint configuration; add the rule to your own): `vitest/no-disabled-tests: error`, `no-focused-tests: error`, `expect-expect: warn` | A lint *blocks* `test.skip`/`.only`/`.todo` in unit tests — worth more than prose in six docs |
+| **Canonical standards** ([`emerging-standards.md`](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md)) | **G36 — No Silent Test Guards** (🔴) and **G37 — userEvent over fireEvent** (🟡), the full rule living in one place only | Reviewer-enforced for the cases lint can't reach (conditional early-returns, E2E skips, fireEvent — with no `testing-library/prefer-user-event` rule installed, G37 stays reviewer-detected) |
 | **Model-agnostic AGENTS.md** | "Literal instruction mode ~~(Opus 4.8)~~" <!-- model-slug-ok: historical strikethrough records the qualifier removed in June 2026 --> → "do not rely on **any model** inferring related work"; "NEVER modify **_or neutralize_** tests… silent guards… See G36" | Removes model-specific branches; one rule for every model |
 
 The two beats are sequential: delegate → observe the gaps in the delegated output → harden the shared instruction set so delegation pays off.
@@ -818,10 +797,7 @@ The two beats are sequential: delegate → observe the gaps in the delegated out
 |------|---------|
 | [`.agent/docs/model-delegation.md`](model-delegation.md) | Beat 1 — mechanical vs correctness work-class routing |
 | [`.agent/skills/cli-dispatch/SKILL.md`](https://{{REPO_URL}}/blob/main/.agent/skills/cli-dispatch/SKILL.md) §Reviewer Effort Policy | Per-role effort bands |
-| `docs/execution/plans/2026-06-13-instruction-set-optimization/audit-findings.md` | The audit (§6) behind Beat 1 |
 | [`.agent/docs/emerging-standards.md`](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md) §G36–G37 | Beat 2 — the parity standards |
-| [`ui/eslint.config.js`](https://{{REPO_URL}}/blob/main/ui/eslint.config.js) | Beat 2 — deterministic `vitest/*` enforcement |
-| `docs/execution/reflections/2026-06-16-options-a11y-qa-reflection.md` | Beat 2 — the MEU-243 review that surfaced G36/G37 |
 
 #### 🔄 Adaptability Notes
 
@@ -936,7 +912,7 @@ Examples of non-standard projects:
 3. 📦 MEU SETUP   → meu-registry.md        → Agent proposes, human reviews
 4. 📝 PLAN        → docs/execution/plans/  → Agent writes → auto-dispatched to review
 5. 🔍 PLAN REVIEW → External Reviewer (`independent_reviewer`) → up to the plan round cap (default 3), agent loops; exec gated by plan_to_exec_gate (🔴 human when `human`; auto when `reviewer-auto`)
-6. ⚙️ IMPLEMENT   → packages/, tests/      → Agent TDD, autonomous
+6. ⚙️ IMPLEMENT   → source and tests       → Agent TDD, autonomous
 7. 🔍 IMPL REVIEW → External Reviewer (`independent_reviewer`) → up to the execution round cap (default 6), agent loops
 8. 📝 CLOSEOUT    → reflections/, handoffs/ → Agent, autonomous
 9. 💾 SUMMARIZE  → EXECUTION_TLDR.md       → Agent generates, 🔴 HUMAN REVIEWS

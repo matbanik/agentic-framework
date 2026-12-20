@@ -22,11 +22,7 @@ This is a production-code correction workflow.
 
 Allowed file writes:
 
-- `packages/**` (production code)
-- `ui/**` (GUI code)
-- `mcp-server/**` (MCP server code)
-- `tests/**` (test files)
-- `tools/**` (build/validation tooling)
+- the production code, the tests and the build or validation tooling that the approved plan names (its Files Modified table, or the `owns` list of the lane)
 - `.agent/context/handoffs/*-implementation-critical-review.md` (correction log appended)
 - `.agent/context/meu-status.yaml` via SSOT CLI (if MEU state changes: `uv run python tools/meu_status.py update`)
 
@@ -175,19 +171,7 @@ Re-run the verification commands from Step 2 to confirm all findings are resolve
 
 ### Step 5b: Evidence Refresh
 
-After ALL corrections are applied, re-run every validation command and update the handoff with fresh counts:
-
-```powershell
-# Python projects
-uv run pytest tests/ --tb=no -q        # Fresh regression total
-uv run pyright <touched-packages>       # Type safety
-uv run ruff check <touched-files>       # Lint
-
-# TypeScript projects (when scaffolded)
-npx vitest run                          # Fresh test total
-npx tsc --noEmit                        # Type safety
-npx eslint src/ --max-warnings 0        # Lint
-```
+After ALL corrections are applied, re-run the static checks and the targeted tests that PROFILE D6 registers for the changed paths, each with its receipt. Include the tests of each shared fixture, configuration file and generated input that changed. Do not run the full gate here: it runs once, after the approval (`AGENTS.md` §Validation Pipeline).
 
 Update the handoff with fresh counts — stale counts from earlier in the session are a recurring finding category.
 
@@ -197,7 +181,7 @@ If any correction changed a contract or architectural pattern:
 
 ```powershell
 # Search for old pattern across all canonical docs
-rg -n -i "<old-pattern>" packages/ tests/ docs/build-plan/ docs/execution/
+rg -n -i "<old-pattern>" <source roots> <test roots> docs/
 ```
 
 Update all references. Document: "Cross-doc sweep: N files checked, M updated."

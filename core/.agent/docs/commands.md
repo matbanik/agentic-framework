@@ -146,15 +146,6 @@ uv run python tools/gate_platform.py check         # Fails on a stage with no cl
 uv run python tools/fleet_stage_compare.py capture --config tools/fleet_stage_compare.json   # Run the configured stage; print its record
 uv run python tools/fleet_stage_compare.py compare SUPER.json MEMBER.json   # Exit 1 on an id or outcome difference
 
-# Development (current scaffold)
-pytest --cov=packages/core --cov-report=term            # Coverage (advisory)
-
-# Planned scaffold commands (run only after the package exists)
-# uv run fastapi dev packages/api/src/{{PROJECT_NAME}}_api/main.py  # API
-# npx tsc --noEmit                                          # TypeScript type check
-# npx vitest run                                            # TypeScript unit tests
-# npx eslint <ts-package>/src --max-warnings 0              # TypeScript lint
-# npm run dev                                               # Electron UI
 ```
 
 ### Reflection loop v3 (exact evidence)
@@ -208,7 +199,7 @@ uv run python tools/plan_packet.py wrap --receipts {{RECEIPTS_DIR}}/<plan> --out
 | Git Workflow | `.agent/skills/git-workflow/SKILL.md` | Agent-safe git operations with SSH commit signing. Prevents interactive prompt hangs. |
 | Codebase Quality Gate | `.agent/skills/quality-gate/SKILL.md` | Validation pipeline: type checks, linting, tests, anti-placeholder scans, evidence checks. Supports phase-level and MEU-scoped runs. |
 | MEU Status SSOT | `.agent/skills/meu-status/SKILL.md` | Query, update, and render MEU completion status via the central YAML SSOT. Replaces manual edits to meu-registry.md and BUILD_PLAN.md status tables. |
-| Pre-Handoff Review | `.agent/skills/pre-handoff-review/SKILL.md` | Self-review protocol addressing 10 recurring patterns from critical review analysis. Reduces average review passes from 4-11 to 3-5. |
+| Pre-Handoff Review | `.agent/skills/pre-handoff-review/SKILL.md` | Self-review protocol addressing 10 recurring patterns from critical review analysis. |
 | Terminal Pre-Flight | `.agent/skills/terminal-preflight/SKILL.md` | Mandatory pre-flight checklist for terminal commands. Enforces the redirect-to-file pattern to prevent PowerShell buffer saturation and session hangs. |
 | Completion Pre-Flight | `.agent/skills/completion-preflight/SKILL.md` | Mandatory pre-flight checklist before stop/report events. Enforces task.md re-read gate and post-truncation recovery sequence to prevent premature stop. |
 | Completion Timestamp | `.agent/skills/timestamp/SKILL.md` | Generate the canonical completion timestamp from the system clock using the skill's registered exact-receipt command; do NOT derive time from UTC tool response headers. |
@@ -236,7 +227,7 @@ uv run python tools/plan_packet.py wrap --receipts {{RECEIPTS_DIR}}/<plan> --out
 - **Model & CLI routing** → `.agent/docs/model-routing.md` — the routed stack (3 model tiers — Coordinator/Builder/Router — + external reviewer + isolated-worker mode), the independent-reviewer chain, and nesting/delegation rules. Canonical source for "which model does which task."
 - Testing strategy → `.agent/docs/testing-strategy.md`
 - Code quality examples → `.agent/docs/code-quality.md`
-- **Emerging standards** → `.agent/docs/emerging-standards.md` — living checklist of MCP/GUI/API standards discovered during development. **Read before planning any MCP or GUI MEU.**
+- **Emerging standards** → `.agent/docs/emerging-standards.md` — the process and conditional standards that ship, and the project's own standards. **Read before planning.**
 - Role specs → `.agent/roles/`
 - Handoff template → `.agent/templates/HANDOFF-TEMPLATE.md`
 - Current focus → `.agent/context/current-focus.md`
@@ -249,9 +240,8 @@ uv run python tools/plan_packet.py wrap --receipts {{RECEIPTS_DIR}}/<plan> --out
 
 Prefix shell commands with RTK. Native filters provide compact views only after
 command-matrix verification. Unsupported commands and exact evidence use
-`rtk proxy`; pass-through-looking forms are not assumed safe. (The originating
-repo's `output-evidence-policy.md` is the longer form of this section; it is
-deliberately not ported — see MANIFEST §EXCLUDED.)
+`rtk proxy`; pass-through-looking forms are not assumed safe. `.agent/docs/output-evidence-policy.md`
+is the longer form of this section.
 
 ## Key Commands
 

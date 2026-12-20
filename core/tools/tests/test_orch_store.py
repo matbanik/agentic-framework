@@ -718,7 +718,7 @@ def test_f2p_ac930_1_land_queue_other_states(tmp_path: Path, state: str) -> None
 
 def _registered(st: Store, run: str, *, now: int) -> None:
     """A registered subscription run on its own lane."""
-    path = write_manifest(st, run, lane=f"tree:P:/lane-{run}")
+    path = write_manifest(st, run, lane=f"tree:/lane-{run}")
     doc = json.loads(path.read_text(encoding="utf-8"))
     doc["launch"].update(
         auth="subscription", claude_version="2.1.327", allowed_tools=["Read", "Edit"]

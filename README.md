@@ -224,8 +224,7 @@ model. You lose the cost saving, not the safety.
   rule must delete or merge an old rule. Obey it. Instruction files that are too long
   measurably decrease agent success.
 - **The orchestrator is a role, a workflow and a set of tools.** It is not a daemon. You start
-  each unattended run, or the agent starts it on your direct word. The orchestrator store and
-  its ledger are not in this package yet.
+  each unattended run, or the agent starts it on your direct word.
 - **Some unattended parts are Windows-only.** These are the scheduled runs on API credits, the
   governed land and the ref guard.
 - **The clone is the default route for a parallel session.** New lane worktrees are off by

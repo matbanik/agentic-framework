@@ -1,11 +1,11 @@
 ---
 name: pre-handoff-review
-description: Self-review protocol addressing 10 recurring patterns from critical review analysis. Reduces average review passes from 4-11 to 3-5.
+description: Self-review protocol addressing 10 recurring patterns from critical review analysis.
 ---
 
 # Pre-Handoff Review Skill
 
-A mandatory self-review checklist that codifies the 10 most common patterns found across 7 critical review handoffs (37+ review passes total). Run this protocol before declaring any MEU "ready for review."
+A mandatory self-review checklist that codifies the 10 most common patterns found in the critical reviews of the originating project. Run this protocol before declaring any MEU "ready for review."
 
 ## When to Use
 
@@ -44,7 +44,7 @@ For each AC in the handoff, verify it against actual code with **both** a test r
 ```powershell
 # For each AC-N, map to:
 # (a) A test name that asserts the behavior
-rg -n "def test_<behavior>" tests/
+rg -n "def test_<behavior>" <test roots>
 
 # (b) An implementation file:line reference
 rg -n "<specific-behavior-from-AC>" <target-file>
@@ -58,7 +58,7 @@ Verify tests actually exercise the claimed behaviors:
 
 ```powershell
 # Check if any integration tests exist (not just unit tests with mocks)
-rg -n "TestClient|create_app|raise_server_exceptions" tests/
+rg -n "TestClient|create_app|raise_server_exceptions" <test roots>
 
 # Verify stubs are behavioral, not structural
 # Prohibited: __getattr__ that silently returns values
@@ -66,8 +66,8 @@ rg -n "TestClient|create_app|raise_server_exceptions" tests/
 rg -n "__getattr__" <stub-files>
 
 # Check that error mapping tests exist
-rg -n "NotFoundError|BusinessRuleError|ValueError" tests/
-rg -n "404|409|422" tests/
+rg -n "NotFoundError|BusinessRuleError|ValueError" <test roots>
+rg -n "404|409|422" <test roots>
 ```
 
 **Live Probe Minimum** (canonical source: `meu-handoff.md` §Live Runtime Probe Requirements):
@@ -89,10 +89,6 @@ When fixing any issue, classify and bound the search:
 
 # Example: if you fixed error mapping in trades.py, check all route files in same package
 rg -n "except (NotFoundError|BusinessRuleError|ValueError)" <same-package-route-files>
-
-# Example: adapter exception sweep — if you fixed 401→BrokerCredentialError in one adapter,
-# verify all adapters follow the canonical mapping (see exceptions.py docstrings):
-rg -n "BrokerSyncError|BrokerCredentialError|401|403|5\d\d" packages/infrastructure/src/{{PROJECT_NAME}}_infra/adapters/
 ```
 
 **Divergence declaration**: Before fixing a "similar location," classify it:
@@ -112,8 +108,8 @@ rg -n -i "<old-pattern>" docs/build-plan/ docs/execution/ .agent/
 
 # Common examples:
 # - Changed token model: rg "HMAC|REST.*token|confirmation_token" docs/
-# - Changed DI wiring: rg "NotImplementedError|stub|fake" packages/
-# - Changed middleware order: rg "withMetrics.*withGuard|withGuard.*withMetrics" mcp-server/
+# - Changed DI wiring: rg "NotImplementedError|stub|fake" <source roots>
+# - Changed middleware order: rg "<old order>" <source roots>
 ```
 
 **Rule**: All references must agree. Any stale reference is a MEDIUM finding during review.
@@ -202,18 +198,3 @@ independent approved verdict.
 | 8 | Lifecycle ordering | T2+ | Reflection after Codex validation |
 | 9 | Error mapping complete | T3 | All exceptions mapped + response body asserted |
 | 10 | **Evidence freshness (LAST)** | ALL | Handoff counts = fresh output from final command run |
-
-## Evidence of Effectiveness
-
-This protocol was derived from analysis of:
-
-| Project | Passes Before | Root Patterns |
-|---------|--------------|---------------|
-| domain-entities-ports | 1 | Lifecycle ordering, validate.ps1, evidence counts |
-| commands-events-analytics | 1 | Missing defaults, test masking, float vs Decimal |
-| rest-api-foundation | 11 | Stub inadequacy, error mapping, scope overstatement |
-| settings-backup-foundation | 10 | KDF contract, SQLAlchemy wiring, missing tests |
-| toolset-registry | 9 | Handle discard, confirmation dead code, doc contradiction |
-| market-data-foundation | 5 | Port return types, DTO coverage, gate failures |
-
-Average passes without protocol: **6.2**. Target with protocol: **3-5** (Tier 1: 1-2, Tier 2: 2-4, Tier 3: 3-5).

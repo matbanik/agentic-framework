@@ -3,7 +3,7 @@ project: "2026-12-19-framework-only-removals"
 date: "2026-12-19"
 source: "docs/execution/plans/2026-12-19-framework-only-removals/implementation-plan.md (user request of 2026-12-19; no build-plan section)"
 meus: []
-status: "draft"
+status: "complete"
 template_version: "2.4"
 ---
 
@@ -11,7 +11,7 @@ template_version: "2.4"
 
 > **Project**: `2026-12-19-framework-only-removals`
 > **Build Plan Section(s)**: none. This package has no `docs/BUILD_PLAN.md`; the source is the human's request of 2026-12-19: "create plan to do the changes like the removal that only applies to this framework".
-> **Status**: `draft`
+> **Status**: `complete`
 
 ---
 
@@ -23,13 +23,13 @@ rule and check that an adopter can use, and change nothing in the originating re
 | # | What an adopter gets today | After this plan |
 |---|---|---|
 | 1 | The orchestrator role and the execution workflow tell the agent to run three tools that the package does not ship, with `--repo P:/zorivest` | The same rules, followed by reading the plan files. Nothing names a missing tool |
-| 2 | `emerging-standards.md`: 1,276 lines, mostly records of one product's screens, tool server and broker data | 320 lines: every rule that another project can use, without the product's history and examples, and a place for the adopter's own rules |
+| 2 | `emerging-standards.md`: 1,276 lines, mostly records of one product's screens, tool server and broker data | 321 lines: every rule that another project can use, without the product's history and examples, and a place for the adopter's own rules |
 | 3 | The planning and task templates have a GUI check and an API spec check that name files which do not ship | The same two checks in neutral words. The spec check runs when any input of the spec changed, as the project registers it |
 | 4 | A research table that points to trading repositories and to `p:\TradeLogger` | The agent looks at the repositories that the project's own research names |
 | 5 | Review, correction and readiness workflows that scan `packages/` and `tests/` only | They scan the source and test roots of the project, and the readiness check runs the targeted check that the project registers |
 | 6 | Small leftovers in more files | Removed or corrected |
 
-Size: 22 files, 293 lines added, 1,386 removed. No shipped code or schema changes and no new test. The
+Size: 22 files, 294 lines added, 1,386 removed. No shipped code or schema changes and no new test. The
 package's `scripts/refcheck.py` loses three allowlist entries, and one existing test changes one line.
 
 **Why the leak stayed.** A test for this exists: `test_added_lines_hold_no_project_leak` in
@@ -351,6 +351,16 @@ decision_log:
     precedents: ["docs/execution/plans/2026-12-19-framework-only-removals/check_gates.py — post"]
     research: { engine: none, sources: [] }
     reasoning: "The plan review showed that a check for phrases passes when a rule is blank"
+  - id: D-9
+    stage: execution
+    question: "How is finding F-001 of the execution review corrected?"
+    resolution: autonomous
+    class: two-way
+    chosen: "Amend the patch in one file, core/.agent/docs/emerging-standards.md. G26 says again that the app remembers the state of the help. G11, G14, G21, G27, G30 and G35 get back smaller parts of their rule, check or severity that a comparison of all 55 original standards found"
+    source_tag: Local Canon
+    precedents: ["docs/execution/plans/2026-12-19-framework-only-removals/implementation-plan.md — If the text must change", "core/.agent/docs/emerging-standards.md at commit 2122029 — the original entries"]
+    research: { engine: none, sources: [] }
+    reasoning: "The entry kept the explanations and lost the memory of the user's choice, which any project can use. The patch digest changes from e87e530f8699ca1a5821619e4121acb768d6613b588e5805fdc388beefb3bc35 to 2570c282481f1866778f46fb14cfb94a4095236e89540e35934a7c6947311caa. The new text needs the approval of the next execution review round"
 ```
 
 ## Research References

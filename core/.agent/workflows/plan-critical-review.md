@@ -26,7 +26,7 @@ Allowed file writes:
 
 Forbidden file writes:
 
-- all product code (`packages/`, `ui/`, `mcp-server/`)
+- all product code, in each source root of the project
 - tests
 - docs outside the canonical review handoff
 - plan files

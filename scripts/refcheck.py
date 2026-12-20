@@ -334,26 +334,6 @@ TOOL_CLASSES: dict[str, tuple[str, str]] = {
         "convenience -- the verdict is already readable as final.json, which is what "
         "review_ledger.py records -- so the workflow names the fallback inline.",
     ),
-    "tools/lane_fill.py": (
-        "not-shipped",
-        "The lane-fill Stop hook of the originating repo: at a stop of the registered "
-        "orchestrator session it blocks once with a status notice that names the plans "
-        "ready to start. The orchestrator role states the rule, so an adopter keeps the "
-        "lanes full by hand.",
-    ),
-    "tools/ready_list.py": (
-        "not-shipped",
-        "Lists the approved plans that can start and runs the exec-start check of one "
-        "plan, from the repository state. The execution-session workflow states the "
-        "check, so an adopter reads the plan's open decisions and asks by hand before "
-        "a lane starts.",
-    ),
-    "tools/ask_ledger.py": (
-        "not-shipped",
-        "The append-only ledger of questions to the human and their answers, which "
-        "feeds the exec-start check. An adopter without it keeps the open questions "
-        "in the plan's task.md or the handoff.",
-    ),
 }
 
 #: Setup-time relocations the ADOPTION-GUIDE prescribes: the package ships one path,

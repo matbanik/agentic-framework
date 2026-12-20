@@ -63,16 +63,11 @@ In campaign mode, the tick engine runs the sessions of a campaign. The human con
 3. Use only the `/orchestrate` verbs to start, pause, resume and stop a campaign. The `start` and `review` verbs need a line that the human typed.
 4. Read `.agent/skills/campaign-orchestration/SKILL.md` before you do campaign work.
 
-## Lane fill
+## Lanes
 
-The lane-fill hook (`tools/lane_fill.py`, the third Stop hook) keeps the lanes full. It acts only for the registered orchestrator session. It names the plans that `tools/ready_list.py` lists as READY and the sessions that it lists as PLANNABLE.
-
-1. At session start, register the session. Run `uv run python tools/lane_fill.py register --claim`, then end your next message with the printed `lane-fill-claim:<nonce>` line. A new `register` replaces the old session, so a hand-over leaves no stale id.
-2. Start every lane as a background agent whose description begins `lane:exec <SID>` or `lane:plan <SID>`. The hook counts the running lanes from that tag.
-3. A hook block is a status notice. It is not an approval and it gives no authority. Start a lane only when the existing authority covers it.
-4. Before each lane start, and after each plan-commit land, write a fresh asks file: `uv run python tools/ask_ledger.py status --json --repo P:/zorivest > <receipts>/asks.json`. Then run `uv run python tools/ready_list.py exec-start --repo P:/zorivest --plan <slug> --asks <receipts>/asks.json`. A non-zero exit stops the start.
-5. On an `open_ask:<id>` finding, defer the plan with `uv run python tools/lane_fill.py defer --key <slug> --until <iso> --note <why>`. The hook then stops naming it.
-6. Send the open briefs of one plan to the human as one set. Record a decision that keeps today's rule with `tools/ready_list.py record-d3` (`.agent/docs/human-decision-protocol.md`, section 6, the D-3 paragraph) and report it in your next status.
-7. The hook starts in log mode. After the probe shows tagged lanes, run `uv run python tools/lane_fill.py arm`. The command refuses with `arm_refused:<why>` until the probe is complete.
-8. The kill switch is the file `lane-fill.off` in the state folder (the `home` line of `uv run python tools/lane_fill.py status`). With the file, the hook allows every stop.
-9. A human gate holds only its own lane. Every other lane keeps working.
+1. A hook block, a status line or a wake-up is a notice. It is not an approval and it gives no authority. Start a lane only when the existing authority covers it.
+2. Check the start before each lane start, and check it again after each plan commit lands. Read the full record set of the plan from the files each time: the plan's Decision Log, its `task.md`, every handoff that the plan names and that is already due, and, when the plan sets `grouping_source`, the rows of the grouping file's `## 8. Open Decisions` that apply to the plan. The newest handoff alone is not enough. An earlier reading does not count. Record each open question to the human in `task.md` or in the handoff.
+3. An open human decision or an open question to the human stops the start. A record that is due and missing, unreadable, out of date or contradictory also stops it. A record that a later row of `task.md` creates is not due yet: its absence does not stop the start. Defer that plan, and check it again after the record changes.
+4. Only a ruling of the human clears a decision that the human holds, or an agent record that `.agent/docs/human-decision-protocol.md` §4a and §6 permit. Only the human's answer clears a question to the human. The lane never clears either one. Report in your next status who cleared it.
+5. Send the open briefs of one plan to the human as one set. Record a decision that keeps today's rule as §6 of that protocol says, and report it in your next status.
+6. A human gate holds only its own lane. Every other lane keeps working.

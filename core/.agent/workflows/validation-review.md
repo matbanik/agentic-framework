@@ -179,7 +179,7 @@ For each item, record PASS or FAIL with evidence:
 // turbo
 Search for banned patterns in all changed files:
 ```bash
-rg "TODO|FIXME|NotImplementedError|pass\s+#\s*placeholder" packages/ tests/
+rg "TODO|FIXME|NotImplementedError|pass\s+#\s*placeholder" <source roots> <test roots>
 ```
 
 ### 5. FIC Acceptance Criteria Verification

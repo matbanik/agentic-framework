@@ -84,8 +84,8 @@ Select-String -Path "docs\build-plan\build-priority-matrix.md" -Pattern "⬜|pen
 Run targeted checks to confirm the codebase is healthy and ready for new work:
 
 ```powershell
-# Quick pytest smoke test (last 20 lines)
-uv run pytest tests/unit/ -x --tb=line -q *> {{RECEIPTS_DIR}}/pytest-smoke.txt; Get-Content {{RECEIPTS_DIR}}/pytest-smoke.txt | Select-Object -Last 20
+# Quick smoke test: the targeted check that PROFILE D6 registers (last 20 lines)
+<registered targeted check> *> {{RECEIPTS_DIR}}/pytest-smoke.txt; Get-Content {{RECEIPTS_DIR}}/pytest-smoke.txt | Select-Object -Last 20
 ```
 
 ```powershell
@@ -95,7 +95,7 @@ git status --short *> {{RECEIPTS_DIR}}/git-status.txt; Get-Content {{RECEIPTS_DI
 
 ```powershell
 # Verify no TODO/FIXME/NotImplementedError blockers in recently modified packages
-rg "TODO|FIXME|NotImplementedError" packages/ --count *> {{RECEIPTS_DIR}}/todo-scan.txt; Get-Content {{RECEIPTS_DIR}}/todo-scan.txt
+rg "TODO|FIXME|NotImplementedError" <source roots> <test roots> --count *> {{RECEIPTS_DIR}}/todo-scan.txt; Get-Content {{RECEIPTS_DIR}}/todo-scan.txt
 ```
 
 If tests are failing or there are unfinished items, note them — they may need resolution before

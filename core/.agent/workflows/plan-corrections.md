@@ -33,8 +33,8 @@ Allowed file writes:
 
 Forbidden file writes:
 
-- production code (`packages/`, `ui/`, `mcp-server/`)
-- test files (`tests/`)
+- production code, in each source root of the project
+- test files, in each test root of the project
 - `docs/build-plan/` sections that describe runtime behavior (unless the plan review explicitly cited them as incorrect)
 
 If a finding requires production code changes, record it as a deferred item and route to `/execution-corrections`.

@@ -227,7 +227,7 @@ When Steps 2–2A surface design questions where the spec is silent or ambiguous
 - Do not present questions with zero precedent sweep or research. If a question cannot be researched (e.g., pure product preference), mark it `Human-decision-required` with class `product-preference`, still lead with a recommendation, and say why research was insufficient. No search tool available → stamp `research: unavailable — <reason>`; never skip the sweep or the brief.
 - The reader should be able to decide from the brief alone — no additional research should be needed.
 - Search the tests for each string, number and field that the plan changes, and put the test changes into one question before the work starts.
-- Reference `emerging-standards.md` — if an existing standard (e.g., UX2, G23, G24) already resolves the question, cite it as the precedent instead of re-researching.
+- Reference `emerging-standards.md` — if an existing standard (e.g., G23, G24) already resolves the question, cite it as the precedent instead of re-researching.
 - Record each autonomous resolution once, in the plan's `## Decision Log`. The closeout reflection lists only the choices that someone could want to reverse, each with a link (Step 6 item 7).
 
 ### 3. Reason About Project Scope
@@ -357,29 +357,15 @@ PROFILE D3 defaults to `docs/BUILD_PLAN.md`; a different D3 path replaces that d
 > do not prepare a provider web-prompt and do not request manual external
 > submission.
 
-### 4A. GUI Element Compliance Check (Conditional)
+### 4A. Conditional Standards Check (Conditional)
 
-> **Trigger:** Any MEU in the project creates, modifies, or migrates `<button>`, `<input>`, `<select>`, `<textarea>`, status badges, or output elements in `ui/src/renderer/`.
+> **Trigger:** The plan changes a tool server, an API, a GUI or a terminal UI. With none of them, record the skip in the plan and continue to Step 5.
 
-If triggered, verify the plan meets these requirements before proceeding to Step 5:
+1. Read `.agent/docs/emerging-standards.md` §Conditional Standards. Add a subtask for each standard whose surface the plan touches.
+2. Give each new or changed interactive element an E2E test that is **written and wired** in the plan (E2). A run that the sandbox blocks is marked `[B]` with a CI follow-up.
+3. When the feature has more than one surface, write the "Parity Gates" section (G25). When it touches more than one layer, write the wiring checklist (G29).
 
-1. **Read [gui-element-reference.md](file:///{{PROJECT_ROOT}}/docs/gui-element-reference.md)** — verify every button, input, and output element in the plan maps to a canonical variant/size/state from the reference guide.
-
-2. **Check Target Spec column** — for each element being created or modified, verify the plan references the correct Target Spec from the relevant index:
-   - [gui-button-index.md](file:///{{PROJECT_ROOT}}/docs/gui-button-index.md) — Target Spec column
-   - [gui-input-field-index.md](file:///{{PROJECT_ROOT}}/docs/gui-input-field-index.md) — Target Spec column
-   - [gui-output-index.md](file:///{{PROJECT_ROOT}}/docs/gui-output-index.md) — Target Spec column
-
-3. **Verify E2E test plan** — every new or modified interactive element must have an E2E test **written and wired** (test-id registered, behavior assertion present) in the plan. E2E *execution* in the agent/reviewer sandbox is environment-dependent (Electron needs a display); an un-run E2E is marked `[B]` with a CI follow-up (`xvfb-run` / `windows-latest`), **not** a completion blocker until the CI runner exists. GUI changes without a written+wired E2E test cannot be marked complete. (See `.agent/docs/testing-strategy.md` §E2E Wave Activation and known-issue `E2E-SANDBOX-NODISPLAY`.)
-
-4. **Run the plan-validation checklist** from [gui-standards-enforcement.md](file:///{{PROJECT_ROOT}}/.agent/docs/gui-standards-enforcement.md) — all 10 items must pass.
-
-5. **Check emerging standards** — verify the plan doesn't violate G30–G35 or E2 from [emerging-standards.md](file:///{{PROJECT_ROOT}}/.agent/docs/emerging-standards.md).
-
-If ANY check fails, fix the plan before presenting in Step 5.
-
-> [!NOTE]
-> **Skip this step** if no MEUs in the project touch GUI elements (e.g., pure domain/infra/API projects). If the named GUI reference files (`docs/gui-element-reference.md`, `docs/gui-button-index.md`, `docs/gui-input-field-index.md`, `docs/gui-output-index.md`, `.agent/docs/gui-standards-enforcement.md`) are absent, skip §4A, record `gui-refs-not-shipped`, and continue to Step 5. MANIFEST excludes these origin indexes.
+Correct the plan before Step 5.
 
 ### 5. Auto-Dispatch Plan Critical Review
 
@@ -684,18 +670,13 @@ After all MEU TDD cycles and handoffs are complete, **continue immediately** wit
 > [!IMPORTANT]
 > **Compact at the MEU boundary.** Once the MEU handoff is **on disk** — and *only* then — compact the transcript using your harness's `context_compaction` capability (`.agent/docs/harness-profiles.md`) before starting the next MEU. The handoff + `task.md` ARE the durable state, so nothing is lost: compaction is lossy, files are not. Compact proactively here while there is headroom (a good summary), rather than letting auto-compaction fire at the context limit (a degraded one). Then re-read `task.md` (recitation above) before acting. If `context_compaction` is `none`, skip this step. See [`.agent/docs/context-compression.md`](../docs/context-compression.md) §Context Compaction.
 
-> **Ordering matters (CR-1):** the execution-critical-review must run against the **final** project state, so all artifact updates (registry, BUILD_PLAN, regression, OpenAPI) come BEFORE the review; reflection/metrics/commit-prep come AFTER it (the reflection records the verdict). This matches the `execution-session.md` lifecycle (registry update → execution review → reflection).
+> **Ordering matters (CR-1):** the execution-critical-review must run against the **final** project state, so all artifact updates (registry, BUILD_PLAN, regression, API spec) come BEFORE the review; reflection/metrics/commit-prep come AFTER it (the reflection records the verdict). This matches the `execution-session.md` lifecycle (registry update → execution review → reflection).
 
 1. Run the MEU gate through the exact receipt command registered in `task.md` (PROFILE D6).
 2. Update MEU status via the registered SSOT task command and preserve its receipt.
 3. Render and check SSOT regions through the registered task command.
 4. Run full regression through an exact receipt of the PROFILE D6 / project test command.
-5. OpenAPI drift: if `tools/export_openapi.py` or `packages/api/` are unshipped, record **skip-with-basis** and continue. If those tools exist and any files in `packages/api/` were created or modified, run the two-step OpenAPI drift check (G8):
-   ```powershell
-   python tools/export_openapi.py --check openapi.committed.json *> {{RECEIPTS_DIR}}/openapi-check.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/openapi-check.txt; exit $code
-   python tools/export_openapi.py -o openapi.committed.json *> {{RECEIPTS_DIR}}/openapi-regen.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/openapi-regen.txt; exit $code
-   ```
-   > **Why two steps?** `--check` provides drift evidence and catches accidental route changes. CI runs `--check` mode — if you forget to regenerate after a real change, CI catches it. Blindly regenerating with `-o` loses this safety net. Run step 2 only when step 1 reported drift.
+5. API spec drift (G8): when an input of the API spec changed, run the spec check that PROFILE D6 registers, with its receipt. The inputs are the scope that D6 registers for the check, with the routes and the shared schemas. Regenerate the spec only when the check reports drift. When no input changed or D6 registers no check, record **skip-with-basis** with the evidence. A manual procedure follows the API spec section of `PLAN-TEMPLATE.md`.
 6. **Auto-dispatch `/execution-critical-review`** and loop corrections until APPROVED (see §6a below). This is NOT optional and is NOT a human gate — a standalone `/create-plan` run owns its own execution review (it does *not* hand off to `/execution-session`). The review now sees the final state (items 1–5). Do not write the reflection/metrics or report completion until the implementation review returns `approved` (or hits the round cap). If the correction loop changes code/tests, re-run the MEU gate (and re-touch items 2–5 if affected) before re-dispatching.
 7. Create reflection file at `docs/execution/reflections/` (see `execution-session.md` §5) — it must record the execution-review rounds/verdict from item 6. Its `### Decisions Log` is a short list of the choices that the agent made without asking and that someone could want to reverse. Each item links to its stage-log entry. If there is no such choice, write `None.` (`human-decision-protocol.md` §6).
 8. Update metrics table in `docs/execution/metrics.md`
@@ -926,7 +907,7 @@ variants. The project-level implementation critique remains the single rolling f
 - [ ] **Execution critical review auto-dispatched (§6a) and looped to `approved`** (or round-cap HARD STOP) — verdict on disk at `.agent/context/handoffs/{plan-folder-name}-implementation-critical-review.md`
 - [ ] MEU registry updated per MEU
 - [ ] Resolved PROFILE D3 hub status regions regenerated and checked through the task receipt; if that file is absent, skip-with-basis / hub N/A (do not invent a second hub besides the resolved D3 path)
-- [ ] OpenAPI drift: **skip-with-basis** when `tools/export_openapi.py` / `packages/api/` are unshipped; otherwise `--check` first, then `-o` only on drift
+- [ ] API spec drift checked through the PROFILE D6 command, or **skip-with-basis** (G8)
 - [ ] Reflection file created
 - [ ] Metrics table updated
 - [ ] Session digest: **skip-with-basis** when session-digest tools are unshipped; otherwise create at `.agent/context/sessions/{conversation-id}/digest.md`

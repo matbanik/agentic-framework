@@ -30,7 +30,7 @@
 
 {{PROJECT_NAME_TITLE}} is built using a **human-supervised, dual-agent orchestration model**. Two roles — the **primary driver** (`coordinator` and `builder`; see `.agent/docs/harness-profiles.md`) and the **external reviewer** (`independent_reviewer`; full chain in `.agent/docs/model-routing.md`) — perform complementary roles under structured workflows, with a human orchestrator maintaining oversight at every critical gate. The method does not depend on what the project *is*; it depends on the work being decomposable into units a reviewer can adversarially check.
 
-The methodology has delivered **200+ Manageable Execution Units (MEUs)** across 11 phases — from domain entities through REST API, MCP server, Electron GUI, pipeline engine, and market data expansion — with a disciplined TDD-first approach that prevents the common failure modes of AI-generated code.
+The methodology comes from a project that delivered more than 200 Manageable Execution Units (MEUs) with it before this package was extracted. It is a disciplined TDD-first approach that prevents the common failure modes of AI-generated code.
 
 **Key principle:** AI agents are powerful but not autonomous. They require structured instructions, adversarial review, human decision gates, and continuous calibration through reflections to produce production-quality software.
 
@@ -125,18 +125,18 @@ The MEU (Manageable Execution Unit) Registry tracks every unit of work:
 - **Status** — ⬜ planned → 🟡 in-progress → ✅ approved
 - **Execution order** — dependency graph per phase
 
-With 200+ MEUs tracked, this registry is the authoritative record of what has been built and what remains.
+This registry is the authoritative record of what has been built and what remains. It is empty until the project registers its first MEU.
 
 ### Emerging Standards
 
-The `emerging-standards.md` file captures implementation standards discovered *during* development — patterns that emerged from real failures and were codified to prevent recurrence. Each standard includes:
+The `emerging-standards.md` file captures implementation standards discovered *during* development — patterns that emerged from real failures and were codified to prevent recurrence. The entries that ship hold a severity, a scope, a rule and its home. Each standard that your project adds includes:
 
 - Severity rating and applicability scope
 - The exact failure that surfaced the standard
 - Bad example (what went wrong) and good example (correct approach)
 - Enforcement checklist for new work
 
-Examples: Schema field parity for MCP tools (M1), pagination response standards (P1), bug-fix TDD protocol (G19), form guard save system (G23).
+Examples: bug-fix TDD (G19), parity across surfaces (G25), no silent test guards (G36).
 
 ---
 
@@ -162,7 +162,7 @@ The `AGENTS.md` file (the master instruction file for all AI agents) codifies ha
 **Why:** AI agents exhibit a strong tendency to "fix" failing tests by weakening assertions rather than fixing the code.
 
 #### Anti-Placeholder Enforcement
-> Before declaring complete, run `rg "TODO|FIXME|NotImplementedError" packages/` and resolve any matches.
+> Before declaring complete, run `rg "TODO|FIXME|NotImplementedError" <source roots>` and resolve any matches.
 
 **Why:** AI agents frequently leave placeholder stubs and mark tasks as complete. The anti-placeholder scan is a hard gate.
 
@@ -238,7 +238,7 @@ The `AGENTS.md` file (the master instruction file for all AI agents) codifies ha
 
 The full nine-phase sequence — every step, its slash command, the convergence caps, and the human-intervention points — lives in the operational source of truth, [`development-lifecycle.md`](development-lifecycle.md). In brief, the cycle is **plan → plan-review → execute (TDD) → execution-review → closeout → commit**, with the primary driver (the `coordinator` and `builder` classes, per `.agent/docs/model-routing.md`) on planning/execution and the external reviewer (`independent_reviewer`) on adversarial review.
 
-> **Model-economics refinement (June 2026) — a two-beat sequence.** Not every step belongs on the frontier model, and adopting a cheaper one safely takes two moves. **Beat 1 — delegation:** a 2-week audit found mechanical findings (count reconciliation, boundary validation, token swaps) drove most of the 116 paid review rounds, so those are now **delegated to the builder tier (`builder`)** at low/medium effort while the coordinator tier + frontier effort stays on the *correctness* class. **Beat 2 — parity:** reviewing the builder tier's first delegated work (MEU-243, with the tier then filled by Sonnet 4.6) exposed style/methodology drift (a silent test guard, a `test.skip`, `fireEvent` vs `userEvent`), so the instruction set was made **model-agnostic and deterministically enforced** — eslint now *blocks* `test.skip`/`.only` (standards **G36**/**G37**), and AGENTS.md rules dropped their `(Opus 4.8)` qualifier. The lesson: delegation only pays off once the shared rules no longer assume *which* model is reading them. See `.agent/docs/model-routing.md` (canonical current routing), `model-delegation.md`, and the lifecycle doc's *Multi-Model Adoption → Delegation + Instruction Parity (`builder`)*.
+> **Model-economics refinement (June 2026) — a two-beat sequence.** Not every step belongs on the frontier model, and adopting a cheaper one safely takes two moves. **Beat 1 — delegation:** a 2-week audit found mechanical findings (count reconciliation, boundary validation, token swaps) drove most of the 116 paid review rounds, so those are now **delegated to the builder tier (`builder`)** at low/medium effort while the coordinator tier + frontier effort stays on the *correctness* class. **Beat 2 — parity:** reviewing the builder tier's first delegated work (MEU-243, with the tier then filled by Sonnet 4.6) exposed style/methodology drift (a silent test guard, a `test.skip`, `fireEvent` vs `userEvent`), so the instruction set was made **model-agnostic and deterministically enforced** — the originating project added a lint rule that *blocks* `test.skip`/`.only` (standards **G36**/**G37**; the package ships no lint configuration), and AGENTS.md rules dropped their `(Opus 4.8)` qualifier. The lesson: delegation only pays off once the shared rules no longer assume *which* model is reading them. See `.agent/docs/model-routing.md` (canonical current routing), `model-delegation.md`, and the lifecycle doc's *Multi-Model Adoption → Delegation + Instruction Parity (`builder`)*.
 
 ---
 
@@ -265,7 +265,7 @@ After accumulating 10-15 MEU reflections, a structured retrospective is performe
 
 ### The Improvement Flywheel
 
-Each reflection cycle makes the next faster. Early MEUs required 4-11 review passes; recent MEUs average 2-3 passes. The Pre-Handoff Self-Review Protocol (7 steps, 10 recurring patterns) was distilled from 7 critical review handoffs spanning 37+ passes.
+Each reflection cycle makes the next faster. In the originating project, early MEUs required 4-11 review passes and later ones 2-3. The Pre-Handoff Self-Review Protocol (7 steps, 10 recurring patterns) was distilled from 7 critical review handoffs spanning 37+ passes.
 
 ### From Reflections to Evolved Instructions (SkillOpt-Inspired)
 
@@ -498,8 +498,8 @@ Token efficiency is built into every workflow:
 | `.agent/workflows/execution-session.md` | Full session lifecycle | [View](https://{{REPO_URL}}/blob/main/.agent/workflows/execution-session.md) |
 | `.agent/workflows/issue-triage.md` | Issue classification & triage | [View](https://{{REPO_URL}}/blob/main/.agent/workflows/issue-triage.md) |
 | `.agent/context/known-issues.md` | Active bugs & limitations tracker | [View](https://{{REPO_URL}}/blob/main/.agent/context/known-issues.md) |
-| `.agent/context/meu-registry.md` | MEU tracking (200+ units) | [View](https://{{REPO_URL}}/blob/main/.agent/context/meu-registry.md) |
-| `.agent/docs/emerging-standards.md` | 20+ codified implementation standards | [View](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md) |
+| `.agent/context/meu-registry.md` | MEU tracking | [View](https://{{REPO_URL}}/blob/main/.agent/context/meu-registry.md) |
+| `.agent/docs/emerging-standards.md` | Process standards, conditional standards, and the standards of the project | [View](https://{{REPO_URL}}/blob/main/.agent/docs/emerging-standards.md) |
 | `.agent/docs/context-compression.md` | Token-efficient artifact rules | [View](https://{{REPO_URL}}/blob/main/.agent/docs/context-compression.md) |
 | `.agent/roles/orchestrator.md` | Orchestrator role definition | [View](https://{{REPO_URL}}/blob/main/.agent/roles/orchestrator.md) |
 | `.agent/roles/reviewer.md` | Reviewer role definition | [View](https://{{REPO_URL}}/blob/main/.agent/roles/reviewer.md) |

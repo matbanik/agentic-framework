@@ -36,7 +36,7 @@ The Go TUI (`tui/`, `charm.land/bubbletea/v2`) has its own four-tier pyramid. Us
 | Unit | `tui/internal/**/_test.go` (default build) | `go -C tui test ./...` | Pure logic, helpers, `tuitest.ParseKeys`/`AssertZones`. |
 | Golden | `tui/internal/screens/*_test.go` | `go -C tui test ./internal/screens/` | Rendered layout text matches a committed golden. |
 | `app.Model` + httptest | `tui/internal/screens/*_test.go` (`http_integration_test.go`, `lifecycle_test.go`) | `go -C tui test ./...` | In-process model logic against a fake REST backend; fast, no terminal. |
-| **Real-binary E2E** | `tui/internal/tuitest/` (`//go:build e2e`) + `cmd/tui-drive` | `go -C tui test ./internal/tuitest/ -tags e2e` | The **compiled** binary spawned in a real PTY (ConPTY/unix), driven by keystrokes, asserted via the captured grid. See [`tui-e2e/SKILL.md`](../skills/tui-e2e/SKILL.md). |
+| **Real-binary E2E** | `tui/internal/tuitest/` (`//go:build e2e`) + `cmd/tui-drive` | `go -C tui test ./internal/tuitest/ -tags e2e` | The **compiled** binary spawned in a real PTY (ConPTY/unix), driven by keystrokes, asserted via the captured grid. See emerging standard **G39**. |
 
 > [!IMPORTANT]
 > **TUI runtime behavior is proven by a real-binary E2E test, not by eyeballing or `browser_subagent`** (which cannot launch a terminal app) — the TUI analog of the GUI "write an E2E test" rule. See emerging standard **G39**.
@@ -115,24 +115,23 @@ def client():
 ```
 tests/
 ├── unit/
-│   ├── test_calculator.py        # PositionSizeCalculator
+│   ├── test_calculations.py      # Pure domain functions
 │   ├── test_entities.py          # Domain entity validation
 │   └── test_value_objects.py     # Enums, value types
 ├── integration/
-│   ├── test_repositories.py      # SQLAlchemy repos + real DB
+│   ├── test_repositories.py      # Repositories + real DB
 │   └── test_unit_of_work.py      # Transaction management
 └── e2e/
-    └── test_api_endpoints.py     # FastAPI TestClient
+    └── test_api_endpoints.py     # API test client
 ```
 
-## What to Test (per entity)
+## What to Test (per component)
 
-| Entity | Unit Tests | Integration Tests |
+| Component | Unit Tests | Integration Tests |
 |--------|-----------|-------------------|
-| Trade | Validation, field defaults | Save, get, list, exists |
-| Account | Validation, type check | Save, get, list |
-| ImageAttachment | Mime type, owner fields | Save, get_for_trade, delete |
-| Calculator | Basic calc, edge cases, zero inputs | N/A (pure function) |
+| Domain entity | Validation, field defaults, type check | Save, get, list, exists |
+| Owned child record | Type and owner fields | Save, get by owner, delete |
+| Pure calculation | Basic calc, edge cases, zero inputs | N/A (pure function) |
 | UnitOfWork | N/A | Commit, rollback, context manager |
 
 ## Write-Boundary Test Matrix
@@ -144,7 +143,7 @@ For any MEU touching API/MCP/UI/config write paths, include these test categorie
 | Valid create | Happy path with all required fields | Yes |
 | Valid update | Partial update with valid fields | Yes |
 | Invalid enum | `account_type="INVALID"` → 422 | Yes |
-| Blank required field | `name=""` or `ticker=""` → 422 | Yes |
+| Blank required field | `name=""` → 422 | Yes |
 | Malformed format | Invalid cron, invalid email, invalid URL → 422 | Yes (when applicable) |
 | Non-positive/OOR numeric | `quantity=-1`, `price=0` → 422 | Yes (when applicable) |
 | Extra/unexpected field | `{"valid_field": "x", "hacker_field": "y"}` → 422 | Yes (when `extra="forbid"`) |

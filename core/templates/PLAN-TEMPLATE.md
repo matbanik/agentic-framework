@@ -179,18 +179,12 @@ rtk proxy {exact runnable command} *> {{RECEIPTS_DIR}}/{receipt}.txt; $code=$LAS
 rtk proxy {exact runnable command} *> {{RECEIPTS_DIR}}/{receipt}.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/{receipt}.txt | Select-Object -Last {N}; exit $code
 ```
 
-### N. OpenAPI Drift Check (if `packages/api/` was modified)
+### N. API Spec Check (if an input of the API spec changed)
 
-> [!IMPORTANT]
-> **Required by G8** when any file in `packages/api/` is created or modified.
-> Uses a two-step pattern: `--check` first (detect), then `-o` only on drift (regenerate).
+> Required by G8. Use the spec check that PROFILE D6 registers. The inputs are the scope that D6 registers for the check, with the routes and the shared schemas. Regenerate only on drift. When no input changed or D6 registers no check, record the skip and its evidence. When D6 registers a manual procedure, do it, write what you observed into the receipt as `evidence.v1`, and let the command check that receipt.
 
 ```powershell
-# Step 1: Detect drift
-rtk proxy uv run python tools/export_openapi.py --check openapi.committed.json *> {{RECEIPTS_DIR}}/openapi-check.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/openapi-check.txt; exit $code
-
-# Step 2: Regenerate ONLY if Step 1 reported [FAIL]
-rtk proxy uv run python tools/export_openapi.py -o openapi.committed.json *> {{RECEIPTS_DIR}}/openapi-regen.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/openapi-regen.txt; exit $code
+rtk proxy {registered spec check, or the command that checks the evidence of the manual procedure or of the skip} *> {{RECEIPTS_DIR}}/api-spec-check.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/api-spec-check.txt; exit $code
 ```
 
 ---

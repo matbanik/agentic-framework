@@ -48,8 +48,8 @@ query: "github {feature name} {language} open source"
 engine: brave
 count: 10
 
-# Strategy 3: Known project repos (check these first)
-# See the reference table below for feature → repo mappings
+# Strategy 3: Reference repos that earlier research of this project names
+# See docs/research/*/
 
 # Strategy 4: Awesome lists
 query: "awesome {domain} github list"
@@ -58,19 +58,6 @@ count: 5
 ```
 
 If local docs and primary sources fully resolve the behavior, GitHub repo scanning is optional rather than mandatory.
-
-### Known Feature → Repo Reference Table
-
-| Feature Area | Repos to Check | What to Extract |
-|---|---|---|
-| **Trade import adapters** | [Deltalytix](https://github.com/hugodemenez/deltalytix), [TradeNote](https://github.com/Eleven-Trading/TradeNote), [Tradervue API](https://github.com/tradervue) | CSV column mappings, field normalization, broker-specific quirks |
-| **Position size calculators** | TradeLogger (local `p:\TradeLogger`), open-source risk calc repos | Formulas, input validation, edge cases (fractional shares, options) |
-| **Wash sale detection** | Tax-loss harvesting libraries, IRS rule implementations | 30-day window logic, substantially identical security matching |
-| **IBKR API integration** | [ib_insync](https://github.com/erdewit/ib_insync), [ibapi](https://github.com/InteractiveBrokers/tws-api) | Connection lifecycle, data request patterns, error handling |
-| **SQLCipher + Electron** | [Signal Desktop](https://github.com/signalapp/Signal-Desktop) | Encryption key management, migration patterns, IPC security |
-| **Calendar trade views** | [AI Trading Journal](https://github.com/Bilovodskyi/ai-trading-journal) | Calendar component, day-cell rendering, trade aggregation |
-| **AI trade analysis** | [Deltalytix AI endpoints](https://github.com/hugodemenez/deltalytix) | Prompt templates, analysis chains, insight categorization |
-| **Trade plan templates** | Trading plan repos, strategy template collections | Plan structure, required fields, conviction scoring |
 
 ---
 
