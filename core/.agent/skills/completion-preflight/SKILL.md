@@ -99,79 +99,11 @@ audit treat it as an open row until the finalize op is `reconciled`, or, under
 `commit_exec: false`, until the final audit's receipt exists. A task without a
 `run_parameters` block keeps the stage-free checks above.
 
-## Structural Marker Checklist
-
-When Step 6 (artifact structural compliance) fires, run these checks on each artifact created this session:
-
-### Reflection files (`docs/execution/reflections/{date}-{slug}-reflection.md`)
-
-Read the `template_version` key of the frontmatter first. `"3.0"` selects the v3 markers.
-`"2.0"`, or no key, selects the v2 markers: the old reflections have no key. Any other value is
-non-compliant (`reflection_version_unknown`). `tools/completion_preflight.py` makes the same choice.
-
-Required v3 markers — grep the file for each. **ALL must match or the reflection is non-compliant:**
-
-```powershell
-rtk proxy pwsh -NoProfile -Command { $path='<reflection-file>'; $patterns=@('Session Facts','Friction Log|Execution Trace','Session Questions','Decisions Log','Pattern Extraction|Patterns to KEEP','Next Session Design Rules|RULE-','Efficiency Metrics','Residue Ledger','Instruction Coverage|schema: v1','sections:','loaded:','decisive_rules:'); foreach ($pattern in $patterns) { if (-not (Select-String -Path $path -Pattern $pattern -Quiet)) { Write-Error ('missing reflection pattern: '+$pattern); exit 1 } }; 'PASS: reflection markers v3' } *> {{RECEIPTS_DIR}}/reflection-structure-v3.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/reflection-structure-v3.txt; exit $code
-```
-
-Required v2 markers, for an old reflection only:
-
-```powershell
-rtk proxy pwsh -NoProfile -Command { $path='<reflection-file>'; $patterns=@('Friction Log|Execution Trace','Pattern Extraction|Patterns to KEEP','Decisions Log','Next Session Design Rules|RULE-','Efficiency Metrics','Rule Adherence','Instruction Coverage|schema: v1','sections:','loaded:','decisive_rules:'); foreach ($pattern in $patterns) { if (-not (Select-String -Path $path -Pattern $pattern -Quiet)) { Write-Error ('missing reflection pattern: '+$pattern); exit 1 } }; 'PASS: reflection markers' } *> {{RECEIPTS_DIR}}/reflection-structure.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/reflection-structure.txt; exit $code
-```
-
-> [!NOTE]
-> Token counts, environment, and implementor-model fields are retired (2026-07-21) — do not emit or validate them.
-
-> [!CAUTION]
-> **Hard gate — not advisory.** If ANY marker above returns 0 matches, the reflection is structurally non-compliant. Execute: read (your harness `read_tool`) `docs/execution/reflections/TEMPLATE.md`, then rewrite the reflection using the template structure of its version (every heading, incl. `### Decisions Log`). The v3 template has 8 `##` and 9 `###` headings. The v2 template has 6 `##` and 9 `###` headings. The YAML block alone is NOT a valid reflection — it is only the final `## Instruction Coverage` section.
-
-> [!CAUTION]
-> **If the exact reflection-marker receipt reports no `sections:` match, the Instruction Coverage YAML is missing.** This means Step 7.5 of `tdd-implementation.md` was skipped. Execute it now: read (your harness `read_tool`) `.agent/schemas/reflection.v1.yaml`, then emit the YAML block in the reflection file.
-
-If ANY marker is missing → read (your harness `read_tool`) `docs/execution/reflections/TEMPLATE.md` and rewrite the reflection using the template structure.
-
-### Handoff files
-
-Run the checks for every path in the plan's Handoff Set: one
-`.agent/context/handoffs/{date}-{project-slug}-{MEU-ID}-handoff.md` per product MEU,
-or, when the plan is non-product (`meus: []`), one project handoff at
-`.agent/context/handoffs/{date}-{project-slug}-handoff.md`.
-
-Required markers:
-
-```powershell
-rtk proxy pwsh -NoProfile -Command { $path='<handoff-file>'; foreach ($pattern in @('Acceptance Criteria|AC-','CACHE BOUNDARY','Evidence|FAIL_TO_PASS','Changed Files')) { if (-not (Select-String -Path $path -Pattern $pattern -Quiet)) { Write-Error ('missing handoff pattern: '+$pattern); exit 1 } }; 'PASS: handoff markers' } *> {{RECEIPTS_DIR}}/handoff-structure.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/handoff-structure.txt; exit $code
-```
-
-If ANY marker is missing → read (your harness `read_tool`) `.agent/templates/HANDOFF-TEMPLATE.md` and fix the handoff.
-
-#### AC-table integrity gate (control C4 — HARD GATE)
-
-The handoff AC table MUST cover **every** AC-ID declared in the plan's AC table. A silently dropped AC is the disclosure half of the "render-first, wire-later" skip class (e.g. an option-column or `Init`-fetch AC vanishing from the handoff). Verify:
-
-```powershell
-# Every AC-ID in the plan must appear in the handoff. Compare the two sets.
-rtk proxy pwsh -NoProfile -Command { $planAcs=@(Select-String -Path docs/execution/plans/{slug}/implementation-plan.md -Pattern 'AC-[0-9]+(?:\.[0-9]+)?' -AllMatches).Matches.Value; $handoffAcs=@(Select-String -Path .agent/context/handoffs/{date}-{project-slug}-{MEU-ID}-handoff.md -Pattern 'AC-[0-9]+(?:\.[0-9]+)?' -AllMatches).Matches.Value; $missing=@(Compare-Object ($planAcs | Sort-Object -Unique) ($handoffAcs | Sort-Object -Unique) | Where-Object SideIndicator -eq '<='); if ($missing) { $missing; exit 1 }; 'PASS: complete AC set' } *> {{RECEIPTS_DIR}}/handoff-ac-check.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/handoff-ac-check.txt; exit $code
-```
-
-> [!CAUTION]
-> If `Compare-Object` reports any plan AC missing from the handoff, the handoff is non-compliant. Either add the AC row (with its real status) or, if the work moved, add a Deferred Items row naming a **scheduled** MEU-ID (control C2). Do NOT close the session with an AC that exists in the plan but nowhere in the handoff.
-
-### Review files (`.agent/context/handoffs/{date}-{slug}-*-critical-review.md`)
-
-Required markers:
-
-```powershell
-rtk proxy pwsh -NoProfile -Command { $path='<review-file>'; foreach ($pattern in @('verdict:','findings_count:','Finding|Severity')) { if (-not (Select-String -Path $path -Pattern $pattern -Quiet)) { Write-Error ('missing review pattern: '+$pattern); exit 1 } }; 'PASS: review markers' } *> {{RECEIPTS_DIR}}/review-structure.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/review-structure.txt; exit $code
-```
-
-> **Fail-safe**: If you cannot find the artifact to grep (e.g., you haven't created it yet), that is itself a compliance failure — create the artifact from its template before proceeding.
-
 ## Closeout Artifact Quality Check
 
 **Trigger:** Before marking ANY closeout task `[x]` (handoff, reflection, metrics).
+
+**Marker checks.** `tools/completion_preflight.py` and `tools/validate_closeout_artifacts.py` check the markers of each reflection, handoff and review, and that the handoffs hold each AC of the plan. Rows C1, C3 and C4 run them (H1-6, H2-4 and H2-5 in the legacy format). A reflection with `template_version: "3.0"` needs the v3 markers; `"2.0"`, or no key, needs the v2 markers. On a missing marker, read the template of the artifact and rewrite the artifact. If `sections:` is missing, read `.agent/schemas/reflection.v1.yaml` and write the Instruction Coverage block.
 
 **Root cause this addresses:** Context fatigue at session end causes agents to treat closeout artifacts as "checkbox items" — writing thin, template-violating content from stale memory instead of following the full template structure. This check is the enforcement mechanism.
 

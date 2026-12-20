@@ -244,6 +244,8 @@ contract is an observation, not a blocker.
    finding on that same surface must demonstrate a NEW, materially different failure of
    the plan's ability to deliver — not a deeper variant of the same class.
 
+**Change test.** If the plan adds or changes a part of the agent process (`.agent/docs/change-policy.md`), check each of its six answers under `## Change test` against the files. A missing or untrue answer is a finding.
+
 ### Plan Review Checklist (Required)
 
 | # | Check | What To Look For |
@@ -349,38 +351,7 @@ If the target path is anything else, abort the edit and continue in findings-onl
 
 ## Step 7: Completion Timestamp (Mandatory Exit Gate)
 
-> [!IMPORTANT]
-> **Context-rot guard.** Re-read this workflow file before proceeding.
-> If you are resuming after context truncation, this step will not exist in your context unless you re-read.
-
-The **very last line** of the agent's chat response must be the timestamp skill output, copied verbatim.
-
-This is a hard exit requirement for every `/plan-critical-review` response, including short rechecks.
-
-Required sequence:
-
-1. Re-read this workflow file to confirm all prior steps are complete.
-2. Invoke the timestamp skill by reading `.agent/skills/timestamp/SKILL.md`.
-3. Run the stamp script with the Windows redirect-to-file pattern:
-
-```powershell
-# // turbo
-python .agent/skills/timestamp/scripts/stamp.py *> {{RECEIPTS_DIR}}/stamp.txt
-```
-
-4. Read `{{RECEIPTS_DIR}}/stamp.txt` with the file viewer.
-5. Copy the file's single output line verbatim as the final chat line.
-
-No text, bullets, caveats, or sign-off may appear after the timestamp line.
-
-Compressed variant for rechecks:
-
-```text
-Recheck appended to <canonical-review-path>. Verdict: <approved|changes_required>. Key evidence: <one sentence>.
-🕐 Completed: YYYY-MM-DD HH:MM (TZ)
-```
-
-The compressed variant still requires invoking the timestamp skill and copying its real output verbatim for the last line.
+Re-read this workflow file, then follow `.agent/skills/timestamp/SKILL.md`. Its output line, copied verbatim, is the very last line of every response of this workflow.
 
 ---
 

@@ -684,14 +684,18 @@ def doc_problems(es: str, sk: str, cmd: str) -> list[str]:
     ):
         if needle not in meta:
             problems.append(f"execution-session.md §5 does not name {needle}")
-    for label, markers in (
-        ("v3", cpf.REFLECTION_MARKERS_V3),
-        ("v2", cpf.REFLECTION_MARKERS),
+    quality = section(sk, "## Closeout Artifact Quality Check")
+    for needle in (
+        "tools/completion_preflight.py",
+        "tools/validate_closeout_artifacts.py",
+        "template_version",
+        '"3.0"',
+        '"2.0"',
     ):
-        if not any(all(f"'{m}'" in ln for m in markers) for ln in sk.splitlines()):
-            problems.append(f"SKILL.md has no {label} marker list")
-    if "template_version" not in sk:
-        problems.append("SKILL.md does not name template_version")
+        if needle not in quality:
+            problems.append(
+                f"SKILL.md Closeout Artifact Quality Check does not name {needle}"
+            )
     cmd_lines = cmd.splitlines()
     for name, needles in RECEIPT_FORMS.items():
         hits = [
@@ -712,7 +716,11 @@ def doc_problems(es: str, sk: str, cmd: str) -> list[str]:
 def test_f2p_982_7_docs_name_v3() -> None:
     es, sk, cmd = text_of(ES), text_of(SK), text_of(CMD)
     assert doc_problems(es, sk, cmd) == []
-    v2_only = "\n".join(ln for ln in sk.splitlines() if "'Residue Ledger'" not in ln)
-    assert doc_problems(es, v2_only, cmd), "a SKILL.md with the v2 list only passes"
+    bare = "\n".join(
+        ln for ln in sk.splitlines() if "tools/completion_preflight.py" not in ln
+    )
+    assert doc_problems(es, bare, cmd), (
+        "a SKILL.md that does not name the marker script passes"
+    )
     es_v2 = es.replace('"3.0"', '"2.0"')
     assert doc_problems(es_v2, sk, cmd), "an execution-session.md without v3 passes"

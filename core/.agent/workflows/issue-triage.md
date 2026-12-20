@@ -115,14 +115,15 @@ using the taxonomy above and sequential thinking.
 
 For each issue, answer the classification questions:
 
-1. **Is it an upstream bug with no local fix?** → `UPSTREAM`
-2. **Is the current workaround sufficient long-term?** → `WORKAROUND-OK`
-3. **Is it blocked on unfinished MEU work?** → `BLOCKED` (identify which MEU)
-4. **Does it need an architectural decision first?** → `ARCH-DECISION`
-5. **Does an existing planned MEU already cover this?** → `MEU-EXPAND`
-6. **Can it fit within an existing build-plan section?** → `MEU-NEW`
-7. **Does it require an entirely new capability area?** → `PLAN-NEW`
-8. **Is it low-severity cleanup?** → `TECH-DEBT`
+1. **Is a fix needed at all?** If nothing breaks without it → `CLOSE` (give the reason)
+2. **Is it an upstream bug with no local fix?** → `UPSTREAM`
+3. **Is the current workaround sufficient long-term?** → `WORKAROUND-OK`
+4. **Is it blocked on unfinished MEU work?** → `BLOCKED` (identify which MEU)
+5. **Does it need an architectural decision first?** → `ARCH-DECISION`
+6. **Does an existing planned MEU already cover this?** → `MEU-EXPAND`
+7. **Can it fit within an existing build-plan section?** → `MEU-NEW`
+8. **Does it require an entirely new capability area?** → `PLAN-NEW`
+9. **Is it low-severity cleanup?** → `TECH-DEBT`
 
 Update the `category` and `priority` fields in `known-issues.yaml` as you classify:
 

@@ -66,6 +66,7 @@ recopy of this package. How to copy, fill, compile, and check: `.agent/INSTANTIA
 - `output-evidence-policy.md` — SSOT for command-output routing: the always-applicable receipt pattern + exact-evidence bypass list, plus the RTK `native`/`proxy`/`explicit bypass` classification that applies only when RTK is installed. Required companion to `AGENTS.md §Output and Evidence`.
 - `issue-lifecycle-guide.md` — How issues are reported, tracked, triaged, planned, and resolved end-to-end, with human/AI handoff points.
 - `triage-meu-loop.md` — Compact portable contract for the report → triage → MEU register → session-group → plan → reflect learning loop.
+- `change-policy.md` — The six questions that a plan for a change of the agent process answers under `## Change test`, and the limits of the policy.
 - `prompt-templates.md` — Copy-paste prompt templates for driving an agentic build session through an AI coding assistant.
 - `natural-writing-guide.md` — Project-wide mandatory style guide for AI-generated prose to avoid "corporate mid" writing patterns.
 - `claude-cli-fallback-lessons.md` — CLI-mechanics lessons from a historical same-vendor fallback. Prohibited 2026-09-07; back on 2026-10-07 only as the conditional `fallback_reviewer` rung (see the file's banner and `model-routing.md` §Independent-reviewer chain); retained for the flag/exit-code details the wrapper encapsulates.

@@ -91,6 +91,7 @@ Skip a full refresh for product-only work (UI, API, populated MEU registries, El
 | `.agent/docs/context-tool-decision-gate.md` | `core/.agent/docs/` | if present in source |
 | `.agent/docs/human-decision-protocol.md` | `core/.agent/docs/` | generalise the precedent-sweep table (ADR dir, standards ids, memory examples). The scrub ledger has the details. |
 | `.agent/docs/triage-meu-loop.md` | `core/.agent/docs/` | issue→MEU learning loop diagram |
+| `.agent/docs/change-policy.md` | `core/.agent/docs/` | the six questions for a change of the agent process |
 | `.agent/docs/diagrams/development-lifecycle-overview.svg` | `core/.agent/docs/diagrams/` | (if present) |
 
 ### Workflows / roles / schemas (re-copy the portable set)

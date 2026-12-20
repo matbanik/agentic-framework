@@ -249,6 +249,7 @@ Output a clear project scope:
 - MEUs included, in execution order
 - Build-plan sections covered
 - In-scope / out-of-scope boundary — every exclusion lands in the plan's **Out of Scope** table with a populated *Basis* column (control C2): `deferred` → a scheduled MEU-ID; `out-of-scope` → a source citation. No bare or hand-waved exclusions.
+- If the project adds or changes a part of the agent process: the answers of `.agent/docs/change-policy.md`, under `## Change test` in `implementation-plan.md`, before the task table
 
 ### 4. Generate Plan
 
@@ -716,27 +717,7 @@ Before ending the turn to present results (via your harness's `end_turn_signal` 
 
 ### 8. Completion Timestamp (Mandatory Exit Gate)
 
-> [!IMPORTANT]
-> **Context-rot guard.** Re-read this workflow file before proceeding.
-> If you are resuming after context truncation, this step will not exist in your context unless you re-read.
-
-The **very last line** of the agent's chat response must be the timestamp skill output, copied verbatim.
-
-Required sequence:
-
-1. Re-read this workflow file to confirm all prior steps are complete.
-2. Invoke the timestamp skill by reading `.agent/skills/timestamp/SKILL.md`.
-3. Run the stamp script with the Windows redirect-to-file pattern:
-
-```powershell
-# // turbo
-python .agent/skills/timestamp/scripts/stamp.py *> {{RECEIPTS_DIR}}/stamp.txt; $code=$LASTEXITCODE; Get-Content {{RECEIPTS_DIR}}/stamp.txt; exit $code
-```
-
-4. Read `{{RECEIPTS_DIR}}/stamp.txt` with the file viewer.
-5. Copy the file's single output line verbatim as the final chat line.
-
-No text, bullets, caveats, or sign-off may appear after the timestamp line.
+Re-read this workflow file, then follow `.agent/skills/timestamp/SKILL.md`. Its output line, copied verbatim, is the very last line of every response of this workflow.
 
 ## Scheduled headless run
 
