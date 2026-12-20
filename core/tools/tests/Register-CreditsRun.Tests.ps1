@@ -259,9 +259,8 @@ Describe 'AC-D.1: a valid manifest and a qualifying M-1 receipt → registered (
         $def | Should -Not -BeNullOrEmpty
         $def.TaskPath | Should -Be '\{{PROJECT_NAME_TITLE}}\Credits\'
         $def.TaskName | Should -Be $script:OkRun
-        [System.IO.Path]::IsPathRooted($def.Execute) | Should -BeTrue
-        [System.IO.Path]::GetFileName($def.Execute) | Should -Be 'pwsh.exe'
-        $def.Argument | Should -BeLike '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "*" -RunId *'
+        $def.Execute | Should -Be '%windir%\System32\conhost.exe'
+        $def.Argument | Should -BeLike '--headless "*pwsh.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "*" -RunId *'
         $file = [regex]::Match($def.Argument, '-File "([^"]+)"').Groups[1].Value
         Test-SamePath $file $script:Launcher | Should -BeTrue
         $def.Argument | Should -Match "-RunId $([regex]::Escape($script:OkRun))$"
@@ -294,6 +293,8 @@ Describe 'AC-D.1: a valid manifest and a qualifying M-1 receipt → registered (
         $mon | Should -Not -BeNullOrEmpty
         @($mon.Triggers | ForEach-Object { $_.Kind }) | Should -Contain 'AtLogOn'
         @($mon.Triggers | Where-Object { $_.RepetitionInterval -eq 'PT5M' }).Count | Should -Be 1
+        $mon.Execute | Should -Be '%windir%\System32\conhost.exe'
+        $mon.Argument | Should -BeLike '--headless "*pwsh.exe" *'
     }
 
     It 'AC-D.1: Register never starts a task' {

@@ -54,7 +54,7 @@ SKIP_FIELDS = {
     "class",
 }
 SUBJECT_RE = re.compile(r"^\[agent\] \S+ \| [A-Z]+ \| \S+ \| \d{2}:\d{2}$")
-DETACHED_PROCESS = 0x00000008
+CREATE_NO_WINDOW = 0x08000000
 
 
 # ── Harness ─────────────────────────────────────────────────────────────
@@ -1195,9 +1195,9 @@ def test_setup_stores_and_rejects_empty(
 def test_detached_mode_writes_pending_and_spawns(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """AC-A.9: detached mode writes one pending file, spawns ``deliver`` with DETACHED_PROCESS, returns in < 150 ms."""
+    """AC-A.9: detached mode writes one pending file, spawns ``deliver`` with CREATE_NO_WINDOW, returns in < 150 ms."""
     mod, home, rec = _setup(monkeypatch, tmp_path)
-    assert mod.DETACHED_PROCESS == DETACHED_PROCESS
+    assert mod.CREATE_NO_WINDOW == CREATE_NO_WINDOW
     monkeypatch.setattr(mod, "DELIVERY_MODE", "detached")
     _stop(mod, tmp_path)
     pending = _pending(home)
@@ -1207,7 +1207,7 @@ def test_detached_mode_writes_pending_and_spawns(
     assert argv[0] == sys.executable
     assert Path(argv[1]).resolve() == _module_path().resolve()
     assert argv[2:] == ["deliver", str(pending[0])]
-    assert flags == (DETACHED_PROCESS if os.name == "nt" else 0)
+    assert flags == (CREATE_NO_WINDOW if os.name == "nt" else 0)
     assert rec.instances == []
     timings = []
     for n in range(5):

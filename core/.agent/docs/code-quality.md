@@ -78,3 +78,13 @@ catch (e: unknown) {
   throw;
 }
 ```
+
+### Windows background starts
+
+A process that starts with no user at the screen must not open a console window.
+
+1. A scheduled task action runs `%windir%\System32\conhost.exe --headless "<program>" <arguments>`. The option `-WindowStyle Hidden` alone is not enough, because the window opens before it is hidden.
+2. A task that runs only Python, with no console child, can run `pythonw.exe` directly.
+3. A child process that a tool starts gets `creationflags=subprocess.CREATE_NO_WINDOW` (Python) or `CreateNoWindow = $true` (PowerShell).
+4. Never use `DETACHED_PROCESS` for a background child. The Python launcher of a virtual environment then opens a visible console, and `pwsh` 7 exits at start with no output. A child that has `CREATE_NO_WINDOW` also lives after its parent ended.
+5. `Stop-ScheduledTask` and the task time limit end only `conhost.exe`. The program goes on, but a console child that it starts later fails with `0xC0000142`. So make the task time limit longer than the slowest run under load, give the program its own time limit for its work, and end the program by its process id when a person must stop it.

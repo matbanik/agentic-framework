@@ -816,8 +816,11 @@ function Get-CreditsConstants {
     return [pscustomobject]@{ REQUEST_ACCEPT_TIMEOUT_S = 120; ORPHAN_REQUEST_S = 150 }
 }
 
-function Get-CreditsTaskArgument([string]$ScriptPath, [string]$Tail) {
-    $text = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
+# A task action runs its program through this host, so no console window opens.
+$script:HeadlessHost = '%windir%\System32\conhost.exe'
+
+function Get-CreditsTaskArgument([string]$PwshPath, [string]$ScriptPath, [string]$Tail) {
+    $text = "--headless `"$PwshPath`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
     if ($Tail) { $text += " $Tail" }
     return $text
 }
@@ -851,8 +854,8 @@ function New-CreditsTaskDefinition {
     return [pscustomobject][ordered]@{
         TaskPath                   = '\{{PROJECT_NAME_TITLE}}\Credits\'
         TaskName                   = $RunId
-        Execute                    = $PwshPath
-        Argument                   = Get-CreditsTaskArgument $LauncherPath "-RunId $RunId"
+        Execute                    = $script:HeadlessHost
+        Argument                   = Get-CreditsTaskArgument $PwshPath $LauncherPath "-RunId $RunId"
         WorkingDirectory           = $ProjectRoot
         LogonType                  = if ($Subscription) { 'S4U' } else { 'Interactive' }
         RunLevel                   = 'Limited'
@@ -889,8 +892,8 @@ function New-CreditsMonitorTaskDefinition {
     return [pscustomobject][ordered]@{
         TaskPath                   = '\{{PROJECT_NAME_TITLE}}\Credits\'
         TaskName                   = 'Monitor'
-        Execute                    = $PwshPath
-        Argument                   = Get-CreditsTaskArgument $MonitorPath ''
+        Execute                    = $script:HeadlessHost
+        Argument                   = Get-CreditsTaskArgument $PwshPath $MonitorPath ''
         WorkingDirectory           = $WorkingDirectory
         LogonType                  = if ($Subscription) { 'S4U' } else { 'Interactive' }
         RunLevel                   = 'Limited'

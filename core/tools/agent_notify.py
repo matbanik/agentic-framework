@@ -79,7 +79,6 @@ LOCK_WAIT_S: float = 2
 LOCK_STALE_S = 30
 LOCK_NAME = "state.lock"
 OUTCOME_LOCK_WAIT_S = 0.5
-DETACHED_PROCESS = 0x00000008
 CREATE_NO_WINDOW = 0x08000000
 PENDING_STALE_S = 600
 LEDGER_RETENTION_S = 25 * 3600
@@ -1445,7 +1444,7 @@ def on_stop(
                 str(pending),
             ]
             try:
-                _spawn(argv, DETACHED_PROCESS if os.name == "nt" else 0, workdir)
+                _spawn(argv, CREATE_NO_WINDOW if os.name == "nt" else 0, workdir)
             except BaseException:
                 with contextlib.suppress(OSError):
                     pending.unlink()
