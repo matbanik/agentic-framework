@@ -50,11 +50,17 @@ kill_old() {
     taskkill /F /T /PID "$winpid" > /dev/null 2>&1 && echo "killed_$winpid" || echo "kill_fail_$winpid"
 }
 
+# beat_age <folder>: print the age of the heartbeat in seconds.
+beat_age() {
+    local beat logged
+    beat=$(mtime "$1/feeder.beat"); logged=$(mtime "$1/feeder.log")
+    [ "$logged" -gt "$beat" ] && beat=$logged
+    echo $(($(date +%s) - beat))
+}
+
 check() {
-    local task=$1 dir=$2 script=$3 limit=$4 beat now age status last killed result
-    beat=$(mtime "$dir/feeder.beat"); now=$(mtime "$dir/feeder.log")
-    [ "$now" -gt "$beat" ] && beat=$now
-    now=$(date +%s); age=$((now - beat))
+    local task=$1 dir=$2 script=$3 limit=$4 age status last killed result
+    age=$(beat_age "$dir")
     if [ "$age" -le "$limit" ]; then echo "ok $task age=${age}s"; return; fi
     if [ -e "$dir/feeder.stop" ]; then echo "skip:stop_file $task"; return; fi
     last=$(tail -n 1 "$dir/feeder.log" 2>/dev/null)
@@ -64,6 +70,9 @@ check() {
         missing) echo "skip:task_missing $task"; log "skip task_missing task=$task"; return ;;
         Disabled) echo "skip:task_disabled $task"; return ;;
     esac
+    # The steps above can take minutes under load, and the feeder can be back by now.
+    age=$(beat_age "$dir")
+    if [ "$age" -le "$limit" ]; then echo "skip:fresh_again $task age=${age}s"; return; fi
     killed=$(kill_old "$dir" "$script")
     if [ "$DRY" = 1 ]; then
         result="dry_run status=$status"
