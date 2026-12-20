@@ -437,7 +437,9 @@ Nothing in that repository was changed. Its drift check compares both copies. Te
 list of accepted differences: `agentic-methodology.md`, `emerging-standards.md`, `orchestrator.md`,
 `pre-handoff-review/SKILL.md`, `execution-corrections.md`, `next-project.md`, `plan-corrections.md`,
 `plan-critical-review.md`, `pre-build-research.md` and `validation-review.md`. Someone must add them there. Until
-then, a later sync can bring the old text back.
+then, the drift check reports them as drift. The list does not affect the sync tool. In a dry run on 2026-12-19 the sync
+would have overwritten none of the ten: eight stopped as conflicts and two needed no change. (Corrected after closeout:
+this section first said that a later sync could bring the old text back.)
 
 ## Follow-ups outside this plan
 
