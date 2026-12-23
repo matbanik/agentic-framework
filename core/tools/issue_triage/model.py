@@ -68,6 +68,9 @@ VALID_CATEGORIES = frozenset(
 
 VALID_PRIORITIES = frozenset({"P0", "P1", "P2", "P3", "P4"})
 
+# Reason codes of the freeze ladder (.agent/docs/freeze-ladder.md)
+FREEZE_REASONS = frozenset({"later", "part-idle", "not-seen", "low-value"})
+
 SEVERITY_ICONS: dict[str, str] = {
     "critical": "🔴",
     "high": "🟠",
@@ -124,6 +127,32 @@ class DuplicateIdError(IssueTriageError):
 
 
 # ─── Validation ───────────────────────────────────────────────────────────
+
+
+def _is_thaw(value: Any) -> bool:
+    """A thaw event is one line of text that is not empty."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    return "\r" not in value and "\n" not in value
+
+
+def _freeze_entry_errors(issue: dict[str, Any]) -> list[str]:
+    """Say why the ``freeze`` entry of a record is not valid."""
+    errors: list[str] = []
+    if issue.get("status") != "candidate":
+        errors.append("a freeze entry needs status 'candidate'")
+    entry = issue["freeze"]
+    if not isinstance(entry, dict) or set(entry) != {"date", "reason", "thaw"}:
+        errors.append("must be a mapping with exactly the keys date, reason and thaw")
+        return errors
+    day, reason = entry["date"], entry["reason"]
+    if not isinstance(day, str) or not _ISO_DATE_RE.match(day):
+        errors.append("date is not a valid ISO date (YYYY-MM-DD)")
+    if not isinstance(reason, str) or reason not in FREEZE_REASONS:
+        errors.append(f"reason is not one of {sorted(FREEZE_REASONS)}")
+    if not _is_thaw(entry["thaw"]):
+        errors.append("thaw must be one line of text that is not empty")
+    return errors
 
 
 def validate(data: dict[str, Any]) -> list[str]:
@@ -310,6 +339,13 @@ def validate(data: dict[str, Any]) -> list[str]:
                                     "must be a mapping"
                                 )
 
+        # freeze entry validation: exactly date, reason and thaw, on a candidate
+        if "freeze" in issue:
+            errors.extend(
+                f"{prefix}.freeze: record '{issue.get('id')}': {why}"
+                for why in _freeze_entry_errors(issue)
+            )
+
         # Duplicate ID check
         issue_id = issue.get("id")
         if issue_id is not None:
@@ -381,6 +417,23 @@ def get_issue(data: dict[str, Any], issue_id: str) -> dict[str, Any] | None:
         if issue["id"] == issue_id:
             return issue
     return None
+
+
+def freeze_issue(issue: dict[str, Any], reason: str, thaw: str, today: str) -> None:
+    """Freeze one open or candidate record: status ``candidate`` and a ``freeze`` entry.
+
+    Raises IssueTriageError("freeze_refused:<why>") and changes nothing on a refusal.
+    A second freeze replaces the entry.
+    """
+    status = issue.get("status")
+    if status not in ("open", "candidate"):
+        raise IssueTriageError(f"freeze_refused:status:{status}")
+    if reason not in FREEZE_REASONS:
+        raise IssueTriageError(f"freeze_refused:reason:{reason}")
+    if not _is_thaw(thaw):
+        raise IssueTriageError("freeze_refused:thaw")
+    issue["status"] = "candidate"
+    issue["freeze"] = {"date": today, "reason": reason, "thaw": thaw}
 
 
 def add_issue(

@@ -267,6 +267,9 @@ If D9 = yes (default for multi-session work):
 5. Smoke: `python tools/issue_triage.py stats` and `python tools/meu_status.py stats`.
 6. Read `.agent/docs/triage-meu-loop.md` — that is the loop diagram for report → triage →
    group → plan → reflect → design rules / new issues.
+7. Fill the context card of `.agent/docs/freeze-ladder.md` with the owner of the project, and
+   let the owner adopt the ladder, before the first `/issue-triage` or `/session-grouping` run.
+   Those workflows run the ladder. Do not guess a field: ask the owner.
 
 If D9 = no: you may omit `tools/issue_triage*`, `tools/meu_status*`, and the context seeds;
 keep `/create-plan` + reflections only.

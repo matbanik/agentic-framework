@@ -59,6 +59,8 @@ uv run python tools/issue_triage.py promote <ID>                     # Promote c
 uv run python tools/issue_triage.py dismiss <ID>                     # Dismiss candidate → dismissed
 uv run python tools/issue_triage.py render --include-candidates      # Render with candidate section
 uv run python tools/issue_triage.py resolve <ID> --resolution <TEXT> [--meu <MEU-ID>]  # Close an issue: status resolved, the resolution text and today's resolved date (--meu appends a meu_links entry); the lane integrator's ki-close request runs this verb
+uv run python tools/issue_triage.py freeze <ID> --reason <CODE> --thaw <EVENT>  # Freeze an open or candidate record (the ladder, `.agent/docs/freeze-ladder.md`)
+uv run python tools/issue_triage.py note <ID> --text <TEXT>          # Add a dated note; refused for a resolved or dismissed record
 
 # Session wait (one wait script, named conditions)
 uv run python tools/session_wait.py check --cond plan_done:<plan> --cond lanes_free   # One line: hold, or each reason why not

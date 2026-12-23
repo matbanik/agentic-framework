@@ -42,6 +42,8 @@ def generate_triage_output(
 
         if issue.get("status") == "resolved":
             archived.append(entry)
+        elif issue.get("status") in ("candidate", "dismissed"):
+            continue
         elif issue.get("category") in _DEFERRED_CATEGORIES:
             deferred.append(entry)
         else:

@@ -9,7 +9,11 @@ Record and manage known issues in the project's YAML single source of truth (`.a
 
 ## When to Use
 
-- **Discovered a bug or issue** during implementation → `add`
+- **Discovered a bug or issue** during implementation → run the freeze ladder (`.agent/docs/freeze-ladder.md`) before `add`:
+  1. Search the records of every status (`list --json`). On a match, add a dated `note` and rate the record again; on KEEP or HUMAN, `promote` a frozen record. `note` refuses a resolved or dismissed record: then file a new record that names the old one.
+  2. On evidence E0, do not file, except for an order of the owner or of an instruction; a floor finding, filed frozen with reason `not-seen` and thaw `release review`; or a finding of an audit workflow.
+  3. Else run the ladder. KEEP or HUMAN → `add` with status `open`, with the route, the run, the count and the cost. FREEZE → `add --add-status candidate`, then `issue_triage.py freeze <id> --reason <code> --thaw "<event>"`. CLOSE → no record, except one that an order requires (the roll-up of `TASK-TEMPLATE.md`).
+  A session-result or lane-payload route files a `candidate` whose `root_cause` starts `freeze: <reason>, thaw: <event>`; the next grouping or `/issue-triage` run writes the entry. A repeat sighting goes into the handoff with the record id.
 - **Need to check if an issue already exists** → `list --json` or `get`
 - **Session end** → `verify` to flag stale issues, then §Distill and Close each one
 - **After modifying the YAML** → `render` to regenerate `known-issues.md`
@@ -54,6 +58,8 @@ uv run python tools/issue_triage.py discover                       # Scan and pe
 uv run python tools/issue_triage.py discover --root /path/to/dir   # Scan specific directory
 uv run python tools/issue_triage.py promote DISC-001               # Promote candidate → open
 uv run python tools/issue_triage.py dismiss DISC-002               # Dismiss candidate → dismissed
+uv run python tools/issue_triage.py freeze ISSUE-ID --reason later --thaw "EVENT"  # Freeze an open or candidate record
+uv run python tools/issue_triage.py note ISSUE-ID --text "TEXT"    # Add a dated note (not resolved or dismissed)
 uv run python tools/issue_triage.py render --include-candidates    # Render with candidate section
 ```
 

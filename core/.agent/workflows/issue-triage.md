@@ -50,6 +50,10 @@ Every active issue must be classified into exactly one category:
 
 ## Steps
 
+### Step 0.4 — Write the pending freeze entries
+
+Before you look at any candidate, write the `freeze` entry of each `candidate` record whose `root_cause` starts with `freeze: <reason>, thaw: <event>`: `issue_triage.py freeze <id> --reason <reason> --thaw "<event>"`. The session-result and lane-payload routes file a frozen finding in this form (`.agent/docs/freeze-ladder.md`).
+
 ### Step 0.5 — Discovery (Optional)
 
 > [!TIP]
@@ -57,6 +61,7 @@ Every active issue must be classified into exactly one category:
 > comments that may represent untracked issues. New findings are registered as
 > `candidate` issues — hidden from the default rendered view until explicitly
 > promoted.
+> These are candidates with no `freeze` entry; a candidate with a `freeze` entry is a record that the ladder froze (`.agent/docs/freeze-ladder.md`).
 
 ```powershell
 rtk uv run python tools/issue_triage.py discover --dry-run *> {{RECEIPTS_DIR}}/discover-scan.txt; Get-Content {{RECEIPTS_DIR}}/discover-scan.txt
@@ -71,7 +76,7 @@ To persist new candidates into the YAML SSOT (without `--dry-run`):
 rtk uv run python tools/issue_triage.py discover *> {{RECEIPTS_DIR}}/discover-persist.txt; Get-Content {{RECEIPTS_DIR}}/discover-persist.txt
 ```
 
-After review, use `promote` and `dismiss` to handle candidates:
+After review, use `promote` and `dismiss` to handle each candidate with no `freeze` entry (the ladder thaws or drops a frozen record, `.agent/docs/freeze-ladder.md`):
 ```powershell
 # Promote a valid candidate to a real open issue
 uv run python tools/issue_triage.py promote DISC-001
@@ -115,7 +120,7 @@ using the taxonomy above and sequential thinking.
 
 For each issue, answer the classification questions:
 
-1. **Is a fix needed at all?** If nothing breaks without it → `CLOSE` (give the reason)
+1. **Run the freeze ladder first** (`.agent/docs/freeze-ladder.md`). Classify only a KEEP record with the questions below; the ladder handles FREEZE, HUMAN and CLOSE.
 2. **Is it an upstream bug with no local fix?** → `UPSTREAM`
 3. **Is the current workaround sufficient long-term?** → `WORKAROUND-OK`
 4. **Is it blocked on unfinished MEU work?** → `BLOCKED` (identify which MEU)
@@ -306,13 +311,13 @@ Present the triage results with:
 The user will:
 - Review and approve/modify project batches
 - Make architecture decisions
-- Then invoke `/session-grouping` (which reads `triage-output.yaml`) or `/create-plan` directly
+- Then invoke `/session-grouping` (which reads `triage-output.yaml`) or, only for a record with a KEEP verdict of the freeze ladder, `/create-plan` directly
 
 ## Integration with `/session-grouping` and `/create-plan`
 
 After triage is complete:
 
-1. `/session-grouping` reads `triage-output.yaml` as its **preferred input**
+1. `/session-grouping` can read `triage-output.yaml` as its input
    (falls back to `known-issues.yaml` if triage output doesn't exist)
 2. Each approved batch from session grouping becomes input to `/create-plan`
 3. During `/create-plan` Step 2, the agent reads the approved batch

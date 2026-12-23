@@ -420,7 +420,7 @@ dismissed          workaround → mitigated → resolved
 
 | Status | Icon | Meaning |
 |--------|------|---------|
-| `candidate` | 📋 | Auto-discovered, awaiting human review |
+| `candidate` | 📋 | Auto-discovered, awaiting human review (a candidate with no `freeze` entry); a candidate with a `freeze` entry is frozen by the ladder (`.agent/docs/freeze-ladder.md`) |
 | `dismissed` | ❌ | False positive from discovery |
 | `open` | ⬜ | Confirmed issue, not yet worked |
 | `in_progress` | 🔵 | Actively being addressed |
@@ -451,7 +451,7 @@ dismissed          workaround → mitigated → resolved
 │  🤖 AUTO-DISCOVERY (periodic)                                   │
 │  └── tools/issue_triage.py discover                             │
 │      Scans TODO/FIXME/HACK in source comments                   │
-│      Creates candidates → human promotes or dismisses           │
+│      Creates candidates with no freeze entry → human reviews    │
 │       │                                                         │
 │       ▼                                                         │
 │  👤 HUMAN INVOKES /issue-triage                                 │

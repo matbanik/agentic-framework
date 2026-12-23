@@ -16,7 +16,9 @@ Usage:
     uv run python tools/issue_triage.py discover [--root DIR] [--dry-run]
     uv run python tools/issue_triage.py promote <id>
     uv run python tools/issue_triage.py dismiss <id>
+    uv run python tools/issue_triage.py freeze <id> --reason CODE --thaw EVENT
     uv run python tools/issue_triage.py resolve <id> --resolution TEXT [--meu MEU-ID]
+    uv run python tools/issue_triage.py note <id> --text TEXT
 
 Follows the meu_status.py CLI pattern (argparse + subcommands).
 """
@@ -36,10 +38,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from tools.issue_triage.model import (
     DEFAULT_MD_PATH,
     DEFAULT_SSOT_PATH,
+    FREEZE_REASONS,
     VALID_COMPONENTS,
     VALID_SEVERITIES,
     VALID_STATUSES,
+    IssueTriageError,
     add_issue,
+    freeze_issue,
     load,
     save,
 )
@@ -102,7 +107,10 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
     print(f"Found {len(results)} issue(s):\n")
     for issue in results:
-        print(f"  [{issue['severity']:8s}] {issue['id']:25s} {issue['title']}")
+        line = f"  [{issue['severity']:8s}] {issue['id']:25s} {issue['title']}"
+        if "freeze" in issue:
+            line += f" [freeze: {issue['freeze']['reason']}]"
+        print(line)
 
     return 0
 
@@ -305,6 +313,7 @@ def _cmd_promote(args: argparse.Namespace) -> int:
                 )
                 return 1
             issue["status"] = "open"
+            issue.pop("freeze", None)
             save(data, args.yaml)
             print(f"OK: Promoted '{target_id}' from candidate -> open")
             return 0
@@ -323,6 +332,7 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
             issue["status"] = "resolved"
             issue["resolution"] = args.resolution
             issue["resolved"] = date.today().isoformat()
+            issue.pop("freeze", None)
             if args.meu:
                 links = list(issue.get("meu_links") or [])
                 if args.meu not in links:
@@ -330,6 +340,33 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
                 issue["meu_links"] = links
             save(data, args.yaml)
             print(f"OK: Resolved '{target_id}'")
+            return 0
+
+    print(f"ERROR: Issue '{target_id}' not found", file=sys.stderr)
+    return 1
+
+
+def _cmd_note(args: argparse.Namespace) -> int:
+    """Append a dated note to an open issue's ``notes``."""
+    text = str(args.text or "").strip()
+    if not text:
+        print("ERROR: empty note", file=sys.stderr)
+        return 1
+
+    data = load(args.yaml)
+    target_id = args.id
+
+    for issue in data.get("issues", []):
+        if issue["id"] == target_id:
+            status = issue.get("status")
+            if status in ("resolved", "dismissed"):
+                print(f"ERROR: Issue '{target_id}' is {status}", file=sys.stderr)
+                return 1
+            old = issue.get("notes")
+            stamp = f"**{date.today().isoformat()}:** {text}"
+            issue["notes"] = f"{old}\n\n{stamp}" if old else stamp
+            save(data, args.yaml)
+            print(f"OK: Noted '{target_id}'")
             return 0
 
     print(f"ERROR: Issue '{target_id}' not found", file=sys.stderr)
@@ -351,8 +388,29 @@ def _cmd_dismiss(args: argparse.Namespace) -> int:
                 )
                 return 1
             issue["status"] = "dismissed"
+            issue.pop("freeze", None)
             save(data, args.yaml)
             print(f"OK: Dismissed '{target_id}' from candidate -> dismissed")
+            return 0
+
+    print(f"ERROR: Issue '{target_id}' not found", file=sys.stderr)
+    return 1
+
+
+def _cmd_freeze(args: argparse.Namespace) -> int:
+    """Freeze an open or candidate issue: status candidate plus a freeze entry."""
+    data = load(args.yaml)
+    target_id = args.id
+
+    for issue in data.get("issues", []):
+        if issue["id"] == target_id:
+            try:
+                freeze_issue(issue, args.reason, args.thaw, date.today().isoformat())
+            except IssueTriageError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+            save(data, args.yaml)
+            print(f"OK: Froze '{target_id}' (reason {args.reason}, thaw {args.thaw})")
             return 0
 
     print(f"ERROR: Issue '{target_id}' not found", file=sys.stderr)
@@ -499,6 +557,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional MEU id to append to meu_links if absent",
     )
 
+    freeze_parser = sub.add_parser("freeze", help="Freeze an open or candidate issue")
+    freeze_parser.add_argument("id", help="Issue ID to freeze")
+    freeze_parser.add_argument(
+        "--reason",
+        required=True,
+        choices=sorted(FREEZE_REASONS),
+        help="Freeze reason code",
+    )
+    freeze_parser.add_argument(
+        "--thaw", required=True, help="The event that thaws the record (one line)"
+    )
+
+    note_parser = sub.add_parser("note", help="Append a dated note to an issue")
+    note_parser.add_argument("id", help="Issue ID to note")
+    note_parser.add_argument("--text", required=True, help="Note text")
+
     args = parser.parse_args(argv)
 
     handlers = {
@@ -515,6 +589,8 @@ def main(argv: list[str] | None = None) -> int:
         "promote": _cmd_promote,
         "dismiss": _cmd_dismiss,
         "resolve": _cmd_resolve,
+        "note": _cmd_note,
+        "freeze": _cmd_freeze,
     }
 
     handler = handlers.get(args.command)

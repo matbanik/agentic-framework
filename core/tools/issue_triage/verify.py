@@ -41,6 +41,27 @@ def _is_path_like(value: str) -> bool:
     return "/" in s or "\\" in s or PurePosixPath(s).suffix != ""
 
 
+def _meu_findings(issue: dict[str, Any]) -> list[dict[str, Any]]:
+    """The finding for a record that links to a completed MEU, if it does."""
+    issue_id = issue.get("id", "unknown")
+    meu_links = issue.get("meu_links", [])
+    if not meu_links:
+        return []
+    completed_meus = _check_meu_completion(meu_links)
+    if not completed_meus:
+        return []
+    return [
+        {
+            "issue_id": issue_id,
+            "type": "meu_completed",
+            "message": (
+                f"Issue '{issue_id}' links to completed MEU(s): "
+                f"{', '.join(completed_meus)}. Consider resolving."
+            ),
+        }
+    ]
+
+
 def verify_issues(
     data: dict[str, Any],
     *,
@@ -58,6 +79,11 @@ def verify_issues(
     threshold = today - timedelta(days=stale_days)
 
     for issue in data.get("issues", []):
+        # A record that the freeze ladder froze still reports a completed MEU link
+        if issue.get("status") == "candidate" and "freeze" in issue:
+            findings.extend(_meu_findings(issue))
+            continue
+
         # Skip resolved, candidate, and dismissed issues
         if issue.get("status") in ("resolved", "candidate", "dismissed"):
             continue
@@ -114,20 +140,7 @@ def verify_issues(
                 )
 
         # Check MEU links for completed MEUs
-        meu_links = issue.get("meu_links", [])
-        if meu_links:
-            completed_meus = _check_meu_completion(meu_links)
-            if completed_meus:
-                findings.append(
-                    {
-                        "issue_id": issue_id,
-                        "type": "meu_completed",
-                        "message": (
-                            f"Issue '{issue_id}' links to completed MEU(s): "
-                            f"{', '.join(completed_meus)}. Consider resolving."
-                        ),
-                    }
-                )
+        findings.extend(_meu_findings(issue))
 
     return findings
 

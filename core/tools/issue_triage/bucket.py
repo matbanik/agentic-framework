@@ -57,7 +57,7 @@ def bucket_issues(
         category = issue.get("category")
         if category is None or category not in ACTIONABLE_CATEGORIES:
             continue
-        if issue.get("status") == "resolved":
+        if issue.get("status") in ("resolved", "candidate", "dismissed"):
             continue
         actionable.append(issue)
 

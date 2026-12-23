@@ -38,7 +38,10 @@ def render_markdown(
     issues = data.get("issues", [])
 
     # Separate candidate/dismissed from main flow
-    candidates = [i for i in issues if i.get("status") == "candidate"]
+    # A record that the freeze ladder froze is not listed with the candidates
+    candidates = [
+        i for i in issues if i.get("status") == "candidate" and "freeze" not in i
+    ]
     # Main categories exclude candidate/dismissed
     active = [i for i in issues if i.get("status") in ("open", "in_progress")]
     mitigated = [i for i in issues if i.get("status") in ("workaround", "mitigated")]
