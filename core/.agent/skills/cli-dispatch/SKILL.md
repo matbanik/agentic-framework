@@ -305,6 +305,10 @@ pwsh -NoProfile -File tools/Invoke-CodexDispatch.ps1 `
   -PromptFile {{RECEIPTS_DIR}}/dispatch/review-prompt.txt
 ```
 
+**Output rule of a review verdict** (the verdict schema states it too):
+
+An `approved` verdict needs at least one checklist item, each with result `pass` or `n/a`, and no finding with `blocking: true`; a `fail` or `partial` checklist result needs `changes_required`, which needs at least one finding with `blocking: true`.
+
 ## The review-loop bound: `-LoopId` or `-NonReviewDispatch`
 
 > [!IMPORTANT]

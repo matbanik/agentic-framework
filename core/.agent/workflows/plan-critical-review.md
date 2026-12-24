@@ -299,6 +299,8 @@ the verdict `summary` (and the review handoff prose), NOT in the structured `fin
 array — the verdict schema requires an empty findings array for `approved`. Never choose
 `changes_required` merely to have a place to list non-blocking notes.
 
+**Output Rule:** An `approved` verdict needs at least one checklist item, each with result `pass` or `n/a`; a `fail` or `partial` checklist result needs `changes_required`.
+
 ---
 
 ## Step 5: Write or Update the Canonical Review Handoff (Required Exit Gate)

@@ -26,6 +26,7 @@
       "enum": ["summary", "standard", "detailed"]
     },
     "verdict": {
+      "description": "An `approved` verdict needs an empty `findings` array and at least one checklist item, each with result `pass` or `n/a`; a `fail` or `partial` checklist result needs `changes_required`.",
       "type": "string",
       "enum": ["approved", "changes_required"]
     },
@@ -68,6 +69,7 @@
         "properties": {
           "check": { "type": "string" },
           "result": {
+            "description": "An `approved` verdict needs an empty `findings` array and at least one checklist item, each with result `pass` or `n/a`; a `fail` or `partial` checklist result needs `changes_required`.",
             "type": "string",
             "enum": ["pass", "fail", "partial", "n/a"]
           },

@@ -366,7 +366,9 @@ def write_state(path: str, state: dict) -> None:
     p = Path(path)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        p.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+        )
     except OSError as exc:
         raise FailClosed(
             f"could not write the review-state receipt to {path}: {exc}. The next "
@@ -3217,6 +3219,25 @@ def _meu_args(value: list[str] | str | None) -> list[str]:
     return [value] if isinstance(value, str) else list(value)
 
 
+def _issue_args(value: list[str] | str | None) -> list[str]:
+    """The resolved issues of a closeout run: ``--issue`` repeats, and a caller may pass one ``str``.
+
+    An empty value names no issue.
+    """
+    if value is None:
+        return []
+    return [item for item in ([value] if isinstance(value, str) else value) if item]
+
+
+def _args_plan(args: argparse.Namespace) -> str | None:
+    """The plan slug of a run: ``--plan-slug``, else the ``--plan`` folder name, else None."""
+    slug = getattr(args, "plan_slug", None)
+    if slug:
+        return str(slug)
+    plan = getattr(args, "plan", None)
+    return Path(plan).parent.name if plan else None
+
+
 def _validate_metrics_rows(args: argparse.Namespace) -> None:
     """One metrics row per ``--meu``; with no ``--meu``, the check of a missing row."""
     for meu in _meu_args(args.meu) or [""]:
@@ -3229,6 +3250,66 @@ def _focus_meu_tokens(focus_status: str) -> set[str]:
     for field in re.findall(r"^\*\*MEU:\*\*\s*(.*?)\s*$", focus_status, re.MULTILINE):
         tokens.update(part.strip().strip("`") for part in field.split(","))
     return tokens
+
+
+def _focus_issue_list(focus_status: str) -> set[str]:
+    """The ids of each ``**Resolved Issues:**`` line: a comma list, backticks optional."""
+    tokens: set[str] = set()
+    for field in re.findall(
+        r"^\*\*Resolved Issues:\*\*[ \t]*(.*?)[ \t\r]*$", focus_status, re.MULTILINE
+    ):
+        tokens.update(part.strip().strip("`") for part in field.split(","))
+    return tokens
+
+
+def _own_status(focus_status: str, plan: str | None) -> str:
+    """The text of the ``## Status`` section that can prove the state of ``plan``.
+
+    A Status section may hold one block for each of several plans. A block starts at an
+    ``**Outcome:**`` line and ends before the next blank line, heading line or
+    ``**Outcome:**`` line. Its ``**Plan:**`` line is below its ``**Outcome:**`` line. The
+    lines of another plan's block must not serve this plan.
+
+    The whole section is read when it has no ``**Plan:**`` line, or when it has at most
+    one ``**Outcome:**`` line and each ``**Plan:**`` line names ``plan``. Else only the
+    blocks that name ``plan`` are read, and the layout must show which plan each field
+    line is of: no ``**Plan:**``, ``**MEU:**`` or Resolved Issue line is outside a block,
+    and from the first block with a ``**Plan:**`` line on, each block holds exactly one.
+    Blocks with no ``**Plan:**`` line that stand above that block are not read.
+
+    Limit: a line directly below this plan's block is read as this plan's when no blank
+    line, heading, ``**Outcome:**`` line or ``**Plan:**`` line shows another owner.
+
+    Raises:
+        Refuse: the section has ``**Plan:**`` lines and none names ``plan``, or its
+            layout does not show which block is of ``plan``.
+    """
+    if not plan:
+        return focus_status
+    named = re.compile(rf"(?<![\w-]){re.escape(plan)}(?![\w-])")
+
+    def plan_lines(text: str) -> list[bool]:
+        """One flag for each ``**Plan:**`` line of ``text``: does the line name ``plan``?"""
+        return [bool(named.search(value)) for value in re.findall(r"(?m)^\*\*Plan:\*\*(.*)$", text)]
+
+    flags = plan_lines(focus_status)
+    if not flags:
+        return focus_status
+    _require(any(flags), f"current_focus Status has Plan lines and none names {plan}")
+    lead, *pieces = re.split(r"(?mi)^(?=\*\*Outcome:\*\*)", focus_status)  # any case, as the approval check
+    cut = [re.split(r"(?m)^(?=#|[^\S\n]*$)", piece, maxsplit=1) for piece in pieces]  # block, then the rest
+    if all(flags) and len(cut) <= 1:
+        return focus_status
+    outside = lead + "".join(part for _, *rest in cut for part in rest)
+    keyed = [(block, plan_lines(block)) for block, *_ in cut]
+    first = next((index for index, (_, found) in enumerate(keyed) if found), len(keyed))
+    _require(
+        not re.search(r"(?m)^\*\*(?:Plan|MEU|Resolved Issues?):\*\*", outside)
+        and all(len(found) == 1 for _, found in keyed[first:]),
+        f"current_focus Status does not show which block is of {plan}: give each block "
+        "a Plan line below its Outcome line and keep its lines together",
+    )
+    return "".join(block for block, found in keyed if found == [True])
 
 
 def _section(text: str, heading: str) -> str:
@@ -3244,18 +3325,27 @@ def _validate_context_state(
     current_focus: Path,
     *,
     issue: str | None,
-    meu: str,
+    meu: str | None,
     date_value: str,
+    plan: str | None = None,
+    any_of_meus: list[str] | None = None,
 ) -> None:
     """The closed issue's resolution in the known-issues SSOT, and the focus file's state.
 
     The YAML file is the source of truth for resolution; the markdown file is its
     rendered view, which must no longer list the issue as active. A closeout that
     resolves no issue checks only the focus file's outcome and MEU.
+
+    ``plan`` is the plan slug. ``_own_status`` gives the text of the ``## Status`` section
+    that can prove its state, or refuses the section.
+
+    With two or more issues the caller checks each issue with ``meu=None`` and each MEU
+    with ``issue=None``. ``any_of_meus`` then holds the ``--meu`` values, and the
+    ``meu_links`` of the issue must name one of them (``issue_no_meu``).
     """
     known_text = _read(known_issues)
     focus = _read(current_focus)
-    focus_status = _section(focus, "## Status")
+    focus_status = _own_status(_section(focus, "## Status"), plan)
     if issue:
         active_text = known_text.split("## Mitigated / Workaround", 1)[0]
         _require(issue not in active_text, "resolved issue remains in active issues")
@@ -3284,20 +3374,29 @@ def _validate_context_state(
             f"issue {issue} resolution missing or empty in known-issues.yaml",
         )
         meu_links = entry.get("meu_links")
-        _require(
-            isinstance(meu_links, list) and meu in meu_links,
-            f"MEU {meu} not in meu_links for issue {issue} in known-issues.yaml",
-        )
+        if meu is not None:
+            _require(
+                isinstance(meu_links, list) and meu in meu_links,
+                f"MEU {meu} not in meu_links for issue {issue} in known-issues.yaml",
+            )
+        if any_of_meus:
+            _require(
+                isinstance(meu_links, list)
+                and bool({str(link) for link in cast("list[Any]", meu_links)} & set(any_of_meus)),
+                f"issue_no_meu:{issue}",
+            )
         _require(
             re.search(rf"^\*\*Resolved Issue:\*\*\s*`?{re.escape(issue)}`?\s*$", focus_status, re.MULTILINE)
-            is not None,
+            is not None
+            or issue in _focus_issue_list(focus_status),
             "current_focus missing exact Resolved Issue field",
         )
     _require(
         re.search(r"^\*\*Outcome:\*\*\s*approved\s*$", focus_status, re.MULTILINE | re.IGNORECASE) is not None,
         "current_focus missing affirmative approved Outcome field",
     )
-    _require(meu in _focus_meu_tokens(focus_status), "current_focus missing exact MEU field")
+    if meu is not None:
+        _require(meu in _focus_meu_tokens(focus_status), "current_focus missing exact MEU field")
     _require(len(known_text.splitlines()) < 100, "known_issues too long")
     _require(len(focus.splitlines()) < 30, "current_focus too long")
 
@@ -3595,13 +3694,15 @@ def _stage_approved_review(run: _StageRun) -> str | None:
 def _stage_reflection_decisions(run: _StageRun) -> str | None:
     args = run.args
     grouping = getattr(args, "grouping", None)
+    issues = _issue_args(args.issue)
     sources = [str(args.plan), *(str(h) for h in run.handoffs)]
-    if args.issue:
+    if issues:
         sources.append(str(args.known_issues_yaml))
     if grouping is not None:
         _read(grouping)
         sources.append(str(grouping))
-    check_linked_records(sources, args.issue or None, getattr(args, "ledger_db", None))
+    for issue in issues or [None]:
+        check_linked_records(sources, issue, getattr(args, "ledger_db", None))
     reflection = str(args.reflection)
     # V3_CONTRACT: each stage is structural or later, so a v3 reflection needs its
     # residue ledger; the final stage adds the facts_stale and residue_unresolved checks.
@@ -3611,25 +3712,40 @@ def _stage_reflection_decisions(run: _StageRun) -> str | None:
         str(args.reflection_template),
         str(args.reflection_schema),
         sources,
-        args.issue or None,
+        issues[0] if issues else None,
         task=getattr(args, "task", None),
         require_residue=True,
         final=run.stage == "final",
     )
+    # check_reflection reads the stage logs for the first issue; read them for the others.
+    for issue in issues[1:]:
+        check_decisions_log(sources, issue)
     return None
 
 
 def _stage_metrics_context(run: _StageRun) -> str | None:
     args = run.args
     _validate_metrics_rows(args)
-    for meu in _meu_args(args.meu):
+    issues = _issue_args(args.issue)
+    meus = _meu_args(args.meu)
+    # With two or more issues, each issue is checked with no MEU (it must link one of the
+    # MEUs) and each MEU with no issue. Else each MEU is checked with the one issue.
+    pairs: list[tuple[str | None, str | None]] = []
+    if len(issues) > 1:
+        pairs.extend((issue, None) for issue in issues)
+        pairs.extend((None, meu) for meu in meus)
+    else:
+        pairs.extend((issues[0] if issues else None, meu) for meu in meus)
+    for issue, meu in pairs:
         _validate_context_state(
             Path(args.known_issues),
             Path(args.known_issues_yaml),
             Path(args.current_focus),
-            issue=args.issue or None,
+            issue=issue,
             meu=meu,
             date_value=str(args.date),
+            plan=_args_plan(args),
+            any_of_meus=meus if len(issues) > 1 else None,
         )
     return None
 
@@ -5946,9 +6062,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo",
         "--plan-slug",
         "--date",
-        "--issue",
     ):
         stage.add_argument(flag)
+    stage.add_argument(
+        "--issue", action="append", help="A resolved issue of the plan; repeat it once per issue."
+    )
     stage.add_argument("--meu", action="append", help="An MEU of the plan; repeat it once per MEU.")
     # The C4 screen of a small session's result.
     p.add_argument("--screen-c4", dest="screen_c4", action="store_true")

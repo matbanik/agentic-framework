@@ -370,6 +370,10 @@ notes: the schema refuses a `changes_required` verdict that names no blocking fi
 so that manoeuvre now fails validation in `review_ledger.py record` rather than
 consuming a round.
 
+An `approved` verdict needs at least one checklist item, each with result `pass` or `n/a`,
+and no finding with `blocking: true`; a `fail` or `partial` checklist result needs
+`changes_required`, which needs at least one finding with `blocking: true`.
+
 ---
 
 ## Step 5: Write or Update the Canonical Review Handoff (Required Exit Gate)

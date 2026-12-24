@@ -38,6 +38,7 @@
       "enum": ["summary", "standard", "detailed"]
     },
     "verdict": {
+      "description": "An `approved` verdict needs at least one checklist item, each with result `pass` or `n/a`, and no finding with `blocking: true`; a `fail` or `partial` checklist result needs `changes_required`, which needs at least one finding with `blocking: true`.",
       "type": "string",
       "enum": ["approved", "changes_required"]
     },
@@ -135,6 +136,7 @@
         "properties": {
           "check": { "type": "string" },
           "result": {
+            "description": "An `approved` verdict needs at least one checklist item, each with result `pass` or `n/a`, and no finding with `blocking: true`; a `fail` or `partial` checklist result needs `changes_required`, which needs at least one finding with `blocking: true`.",
             "type": "string",
             "enum": ["pass", "fail", "partial", "n/a"]
           },
