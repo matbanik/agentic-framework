@@ -2,7 +2,8 @@
 project: "2026-11-07-usb-kit-hardening"
 source: "docs/execution/plans/2026-11-07-usb-kit-hardening/implementation-plan.md"
 meus: []
-status: "approved"
+status: "superseded"
+superseded_by: "docs/execution/plans/2026-11-15-usb-kit-usability/implementation-plan.md"
 stop_gate: "released:human-gate"  # "armed" | "released:<round-cap|reviewer-unavailable|human-gate|handback|done>"
 template_version: "2.6"
 ---

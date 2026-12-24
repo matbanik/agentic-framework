@@ -73,6 +73,7 @@ but fail for unrelated reasons and are fixed in different places.
 from __future__ import annotations
 
 import argparse
+import functools
 import posixpath
 import re
 import shutil
@@ -99,6 +100,18 @@ ROOTS = (
     "core/",
     "examples/",
     "docs/",
+)
+
+#: The maintainer's own plans, one folder each.
+PLANS = "docs/execution/plans/"
+
+#: The files that belong to one plan outside its folder. A name is matched whole, so the
+#: records of a plan whose slug only starts with a closed slug stay in the scan.
+PLAN_RECORDS = (
+    ".agent/context/handoffs/{}-handoff.md",
+    ".agent/context/handoffs/{}-plan-critical-review.md",
+    ".agent/context/handoffs/{}-implementation-critical-review.md",
+    "docs/execution/reflections/{}-reflection.md",
 )
 
 #: Files where a MANIFEST-EXCLUDED reference is STILL a failure. These are loaded
@@ -222,15 +235,6 @@ NOT_A_PROMISE = {
         "Cited *as* an example of a mid-path false positive the reviewer should "
         "expect from the sweep regex ('tui/tools/generate.go reported as "
         "tools/generate.go'). Naming it is the instruction, not a claim it exists."
-    ),
-    (".agent/context/handoffs/2026-10-20-review-limits-parameters-plan-critical-review.md", 196, "core/tools/run_parameters.py.orig"): (
-        "Historical plan-review record (2026-10-20): the reviewer names a stray backup file it saw; not a claim the file ships."
-    ),
-    ("docs/execution/plans/2026-10-20-review-limits-parameters/implementation-plan.md", 232, "core/.agent/workflows/execution-session.md:182–205"): (
-        "The file exists; the approved plan cites the line range with an en dash, which LINE_CITATION does not parse."
-    ),
-    ("docs/execution/plans/2026-10-20-review-limits-parameters/task.md", 41, "scripts/tests/test_instantiate_review_limits.py::test_shipped_file_equals_constants"): (
-        "The file exists; the task row cites a pytest node id (``::test_...``), not a path."
     ),
 }
 
@@ -560,8 +564,23 @@ def resolve(ref: str, shipped: set[str], referrer: str = "") -> str | None:
     return None
 
 
+def own_folder_link(raw: str, referrer: str, shipped: set[str]) -> str | None:
+    """A link target that starts like a root path but names a file beside *referrer*.
+
+    A skill links its own files (``](templates/x.md)``), and Markdown reads such a target
+    from the folder of the document. Only a link gets this reading: a code span or a
+    command (``scripts/x.py``) is read from the repository root, so a file of the same
+    name beside the document does not satisfy it. The result is always a shipped path. So
+    a target that climbs out of the folder with ``..`` keeps its normal reading, and the
+    folder of the document cannot put it in a tree or under a name that is excused.
+    """
+    ref = normalize(raw)
+    beside = f"{posixpath.dirname(referrer)}/{ref}"
+    return beside if ref and beside in shipped else None
+
+
 def scan_refs(
-    md_paths: list[Path],
+    md_paths: list[Path], shipped: set[str],
 ) -> tuple[list[tuple[str, int, str]], dict[str, list[str]]]:
     """Return ([(package_rel_file, line_no, ref)], {file: lines}).
 
@@ -575,14 +594,10 @@ def scan_refs(
         lines = path.read_text(encoding="utf-8").splitlines()
         text_by_file[rel] = lines
         for line_no, line in enumerate(lines, start=1):
-            for raw in CODE_SPAN.findall(line) + LINK.findall(line):
-                ref = normalize(raw)
-                if ref:
-                    found.append((rel, line_no, ref))
+            refs = [normalize(raw) for raw in CODE_SPAN.findall(line)]
             for raw in LINK.findall(line):
-                ref = normalize_link(raw, rel)
-                if ref:
-                    found.append((rel, line_no, ref))
+                refs += [own_folder_link(raw, rel, shipped) or normalize(raw), normalize_link(raw, rel)]
+            found += [(rel, line_no, ref) for ref in refs if ref]
     return found, text_by_file
 
 
@@ -609,6 +624,7 @@ def is_markdown_link(lines: list[str], line_no: int, ref: str, referrer: str = "
 
 
 def all_markdown() -> list[Path]:
+    """Every Markdown file of the package, closed records included."""
     return sorted(
         p
         for p in PKG_ROOT.rglob("*.md")
@@ -616,12 +632,86 @@ def all_markdown() -> list[Path]:
     )
 
 
+@functools.cache
+def front_matter_loader() -> type | None:
+    """A safe YAML loader that refuses a key given twice; ``None`` without PyYAML.
+
+    PyYAML alone keeps the last of two equal keys. The cache gives the notice once a run.
+    """
+    try:
+        from yaml import SafeLoader
+    except ImportError:
+        print("NOTE  PyYAML is not installed: no plan counts as closed, so every plan is scanned")
+        return None
+
+    class UniqueKeys(SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            keys = [self.construct_object(key, deep=True) for key, _ in node.value]
+            if len(set(keys)) != len(keys):
+                raise ValueError("a key is given twice")
+            return super().construct_mapping(node, deep)
+
+    return UniqueKeys
+
+
+def plan_state(slug: str) -> dict[str, str]:
+    """The ``status`` and ``superseded_by`` strings of a plan's ``task.md`` front matter.
+
+    A closed plan leaves the scan, so only a clean parse gives a state: a line that looks
+    like a key can be the text of a longer value. Each fault (no front matter, broken
+    YAML, a key given twice, an unreadable file) gives no state, and the plan stays in.
+    """
+    loader = front_matter_loader()
+    try:
+        text = (PKG_ROOT / PLANS / slug / "task.md").read_text(encoding="utf-8")
+        head, end, _ = text.partition("\n---\n")
+        front = loader(head).get_single_data() if loader and end and text.startswith("---\n") else {}
+        return {key: front[key] for key in ("status", "superseded_by")
+                if isinstance(front.get(key), str)}
+    except Exception:  # a fault in one plan neither stops the check nor closes the plan
+        return {}
+
+
+def closed_plans() -> set[str]:
+    """The plans whose work is over: complete, or superseded by a complete plan.
+
+    Each other state keeps the plan in the scan: a draft, an approved plan that nobody
+    has executed, a plan in progress, no status at all, or a successor still open.
+    """
+    states = {path.parent.name: plan_state(path.parent.name)
+              for path in (PKG_ROOT / PLANS).glob("*/task.md")}
+    complete = {slug for slug, state in states.items() if state.get("status") == "complete"}
+    successors = {f"{PLANS}{slug}/implementation-plan.md" for slug in complete}
+    return complete | {slug for slug, state in states.items()
+                       if state.get("status") == "superseded"
+                       and state.get("superseded_by") in successors}
+
+
+def scanned_markdown() -> list[Path]:
+    """The Markdown files of a full scan: all but the records of closed plans.
+
+    A plan, a review or a handoff of closed work names files that were planned, dropped
+    or renamed since. It was true when it was written, and nobody acts on it now. All
+    living text stays in: the issue register, the session notes, each open plan and
+    everything under ``core/``.
+    """
+    closed = closed_plans()
+    records = {form.format(slug) for slug in closed for form in PLAN_RECORDS}
+    scanned = []
+    for path in all_markdown():
+        rel = path.relative_to(PKG_ROOT).as_posix()
+        in_closed_plan = rel.startswith(PLANS) and rel[len(PLANS):].split("/")[0] in closed
+        if not in_closed_plan and rel not in records:
+            scanned.append(path)
+    return scanned
+
+
 def run_refcheck(md_paths: list[Path], *, report: bool = True) -> tuple[int, list[str]]:
     """Return (exit_code, failure_lines). ``report=False`` suppresses stdout."""
     shipped = iter_shipped()
     excluded = read_excluded()
     required = required_files()
-    refs, text_by_file = scan_refs(md_paths)
+    refs, text_by_file = scan_refs(md_paths, shipped)
     out: list[str] = []
 
     unresolved: list[tuple[str, int, str]] = []
@@ -667,7 +757,7 @@ def run_refcheck(md_paths: list[Path], *, report: bool = True) -> tuple[int, lis
     # A stale exemption is a hole in the gate: it would silently absolve a future
     # reference at the same coordinates. Only meaningful on a full scan.
     stale: list[tuple[str, int, str]] = []
-    if len(md_paths) == len(all_markdown()):
+    if md_paths == scanned_markdown():
         stale = sorted(set(NOT_A_PROMISE) - used_exemptions)
         for key in stale:
             out.append(
@@ -729,7 +819,7 @@ def run_toolcheck(md_paths: list[Path], *, report: bool = True) -> tuple[int, li
     it shares a file with.
     """
     shipped = iter_shipped()
-    full_scan = len(md_paths) == len(all_markdown())
+    full_scan = md_paths == scanned_markdown()
 
     seen: dict[str, list[str]] = {}
     for path in md_paths:
@@ -1284,7 +1374,7 @@ def main() -> int:
             reconfigure(encoding="utf-8", errors="replace")
 
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--all", action="store_true", help="scan every packaged .md")
+    parser.add_argument("--all", action="store_true", help="scan every packaged .md but the records of closed plans")
     parser.add_argument(
         "--required-only",
         action="store_true",
@@ -1357,7 +1447,7 @@ def main() -> int:
         return run_backlink(args.backlink)
 
     if args.tools_only:
-        return run_toolcheck(all_markdown())[0]
+        return run_toolcheck(scanned_markdown())[0]
 
     if args.required_only:
         md_paths = sorted(PKG_ROOT / rel for rel in required_files())
@@ -1370,13 +1460,13 @@ def main() -> int:
                 return 2
             md_paths.append(path)
     else:
-        md_paths = all_markdown()
+        md_paths = scanned_markdown()
 
     ref_code = run_refcheck(md_paths)[0]
     # Both gates always run, and the tool gate only runs on a full scan: its stale
     # check compares the classification table against the whole package, so a subset
     # scan would report every unreferenced-in-this-subset entry as stale.
-    tool_code = run_toolcheck(all_markdown())[0] if md_paths == all_markdown() else 0
+    tool_code = run_toolcheck(md_paths)[0] if md_paths == scanned_markdown() else 0
     return ref_code or tool_code
 
 

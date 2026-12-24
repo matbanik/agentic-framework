@@ -122,7 +122,7 @@ Skip a full refresh for product-only work (UI, API, populated MEU registries, El
 | `.agent/skills/subagent-delegation/SKILL.md` | **required for subagent flows** |
 | `.agent/skills/issue-triage/SKILL.md` | **required for issue→MEU loop** |
 | `.agent/skills/meu-status/SKILL.md` | **required for issue→MEU loop** |
-| `.agent/skills/deep-research-prompting/{SKILL.md,templates/**,scripts/**}` | **required for `/inspiration-research`** (Pomera MCP — manual adopter edit if substituting). **Do not** copy `capabilities/` (machine-local dated snapshots; an adopter's first run writes its own). Source is the machine-global `P:/.agent/skills/deep-research-prompting/`; `tools/_fw_sync.py --file <dest>` per closure file, never `--scope all`. The workflow stub's `## Project Setting` table (`project_output_root`, optional domain overlay) is the adopter knob |
+| `.agent/skills/deep-research-prompting/{SKILL.md,templates/**,scripts/**}` | **required for `/inspiration-research`** (Pomera MCP — manual adopter edit if substituting). **Do not** copy `capabilities/` (machine-local dated snapshots; an adopter's first run writes its own). Source is the machine-global `P:/.agent/skills/deep-research-prompting/`; `tools/_fw_sync.py --file <dest>` per closure file, never `--scope all`. After a copy, make two package edits again: take the versioned model name out of the `d2-gemini.md` template (gate exit 6), and write the full path of `strip_embedded_images.py` in Step 7 of `SKILL.md` (gate exit 7). The workflow stub's `## Project Setting` table (`project_output_root`, optional domain overlay) is the adopter knob |
 | `.agent/skills/session-wait/SKILL.md` | **Re-copy.** Byte-identical; it names no project, no drive path and no model |
 | `.agent/skills/agent-notify/SKILL.md` | **hand-merge, never recopy** — the package copy drops the source's stop-gate wiring, plan paths and `uv run`, and writes receipts under `{{RECEIPTS_DIR}}` |
 | `~/.claude/skills/context-1m/{SKILL.md,scripts/toggle_1m.py}` (machine-global user skill, not in the source repo) | `core/.agent/skills/context-1m/` — **hand-merge, never recopy.** The package copy replaces the source's model tier names with "models that offer a native 1M window" (sanitize Gate 2), uses `$HOME` and the OS temp directory instead of fixed user paths, reads a missing settings file as `on` and creates it on `off`, and adds the no-headless-toggle rule and `scripts/tests/`. Re-run those tests after a merge |
@@ -293,7 +293,7 @@ review limits change here); a source that calls it 2.5 is the same change.
 | `.agent/skills/terminal-preflight/SKILL.md`, `.agent/skills/claude-credits/templates/resume-brief.md` | same under `core/` | The lane worktree release order; the old-route paragraph of the resume brief |
 | `.agent/lane-route.json` | `core/.agent/lane-route.json.template` | Same schema (`lane-route/1`); `required` false, `exempt` empty. Never ship the source project's `exempt` list |
 | _(package)_ | `scripts/refcheck.py` `ADOPTER_CREATED`, `scripts/tests/test_run_parameters_template.py` | `.agent/lane-route.json` is adopter-created (like the run-parameters policy); the template test pins `template_version` 2.6 |
-| `tests/tooling/test_lane_route_tooling.py`, `test_lane_route_instructions.py` | `core/tools/tests/` | Imports through `tools.tests`; the junction config comes from `lane_worktree_config`. Dropped: the real-scanner test (needs the source's `.secrets.baseline` and `.pre-commit-config.yaml`) and the source-project plan `ns1` case of the template check |
+| `tests/tooling/test_lane_route_tooling.py`, `test_lane_route_instructions.py` | `core/tools/tests/` | Imports through `tools.tests`; the junction config comes from `lane_worktree_config`. Dropped: the real-scanner test (needs the source's `.secrets.baseline` and `.pre-commit-config.yaml`) and the `ns1` plan case of the template check, which reads a plan of the source project |
 
 Not ported because the package copy has no matching paragraph: `.agent/docs/testing-strategy.md`
 (`--snapshot`) and `.agent/skills/cli-dispatch/SKILL.md` (executor worktree sentence).
@@ -313,6 +313,11 @@ stand-in comment in each shipped file; keep its `effort:` pin.
 The shipped `.claude/agents` files are **AUTOGEN templates**
 generated from a registry, not hand-maintained pins. Refresh when guardrail prose
 changes. Do not recopy the package to move a `model:` value.
+
+Each file carries the SHA of the live compiled registry in its stamp line. After each
+change of the live registry the stamps are old and `--verify` exits 5. Write the new SHA
+(`sha256sum <registry home>/model-registry.json`) in the four stamp lines and nothing
+else. Do not run `sync` on `core/`: it also writes a live `model:` value.
 
 ### Templates
 
@@ -369,7 +374,11 @@ rtk proxy python scripts/sanitize.py --verify *> {{RECEIPTS_DIR}}/agentic-framew
 ```
 
 `--verify` runs five gates and reports all of them before exiting, so one round of
-fixes clears all five rather than discovering them one per run:
+fixes clears all five rather than discovering them one per run. The first three leave
+out `.agent/context/` and `docs/execution/` at the package root. The last two read them
+too, and leave out only the records of a closed plan: its folder, handoff, reviews and
+reflection. A plan is closed when the front matter of its `task.md` says
+`status: "complete"`, or `"superseded"` with a `superseded_by` plan that is complete:
 
 | Gate | Exit | Fails on |
 |---|---|---|

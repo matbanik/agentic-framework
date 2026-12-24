@@ -461,7 +461,7 @@ then ask for synthesis.
 Not part of the generation run — invoked when the human returns with outputs present in
 `{project_output_root}/{topic-slug}/`.
 
-1. Run `scripts/strip_embedded_images.py` on the topic folder (§6). Stop and report on exit 1.
+1. Run `.agent/skills/deep-research-prompting/scripts/strip_embedded_images.py` on the topic folder (§6). Stop and report on exit 1.
 2. Apply the §6 new codename rule to what the outputs name.
 3. With ≥ 2 outputs, write `synthesis.md` using the **§6 band table**: Consensus /
    Single-source (VERIFY) / Contradiction / Gap, every line attributed to its provider(s).

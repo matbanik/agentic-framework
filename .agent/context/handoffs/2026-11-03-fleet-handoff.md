@@ -155,9 +155,9 @@ The bootstrap agent ends with a report: what it installed, versions, what still 
 and the handshake result. It never handles a credential value. Versions and the full item list
 are in the 2026-10-31 proposal §4.
 
-**Open question:** where the template lives. Candidates are `core/.agent/fleet/` in this repo,
-adopted by projects like other templates, or the shared `P:/.agent` registry home. The per-project
-manifest probably belongs in each project repo.
+**Answered by the fleet MVP plan (2026-11-03):** the template is `.agent/fleet/bootstrap.md` at the
+root of this repo. The per-project manifest is a file of each project repo, made from
+`core/.agent/fleet.json.template`.
 
 ### 5.2 Universal communication (requirements 2, 3 and 5)
 

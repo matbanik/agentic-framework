@@ -4,7 +4,8 @@ date: "2026-11-07"
 source: "USER_EXPLICIT 2026-11-07 direction on the fleet USB kit review (seven findings, restated in Goal)"
 meus: []
 run_parameters: "absent — run parameters are disabled in this repo (run_parameters.py status: policy_missing); Step 0 resolved manual"
-status: "in_progress"
+status: "superseded"
+superseded_by: "docs/execution/plans/2026-11-15-usb-kit-usability/implementation-plan.md"
 template_version: "2.4"
 ---
 
@@ -12,7 +13,7 @@ template_version: "2.4"
 
 > **Project**: `2026-11-07-usb-kit-hardening`
 > **Build Plan Section(s)**: none. This framework package has no `docs/BUILD_PLAN.md` hub. The scope source is the review of commits `28f76e0` (the fleet USB drive kit) and `f8ce76e` (the Ubuntu installer drive), which the human directed on 2026-11-07: "do all 3 as you recommended and proceed".
-> **Status**: `in_progress`
+> **Status**: `superseded` by `docs/execution/plans/2026-11-15-usb-kit-usability/`. No row was executed.
 
 ---
 

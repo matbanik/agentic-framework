@@ -88,6 +88,147 @@ class PackagingTests(unittest.TestCase):
     def test_unrelated_missing_tool_stays_unresolved(self):
         self.assertIsNone(refcheck.resolve("tools/not-a-real-gate.py", set()))
 
+    def gate_codes(self, files, output=None):
+        """The codes of the reference gate and the tool gate on a package of *files* only."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            with (
+                patch.multiple(refcheck, PKG_ROOT=root, CORE=root / "core", MANIFEST=root / "core/MANIFEST.md",
+                               NOT_A_PROMISE={}, TOOL_CLASSES={}),
+                contextlib.redirect_stdout(output or io.StringIO()),
+            ):
+                return sanitize.verify_references(root), sanitize.verify_tool_commands(root)
+
+    def test_reference_gates_leave_out_only_the_records_of_closed_plans(self):
+        planted = "Run `tools/no-such-gate.py`, then read `.agent/docs/no-such-doc.md`.\n"
+        plans, handoffs = "docs/execution/plans/", ".agent/context/handoffs/"
+
+        def task(status, by=None):
+            return "---\n" + f'status: "{status}"  # a comment\n' * bool(status) + (
+                f'superseded_by: "{plans}{by}/implementation-plan.md"\n' if by else "") + "---\n" + planted
+
+        closed = {
+            f"{plans}done/task.md": task("complete"),
+            f"{plans}done/implementation-plan.md": planted,
+            f"{plans}old/task.md": task("superseded", "done"),
+            **{f"{handoffs}{slug}-{kind}.md": planted for slug in ("done", "old")
+               for kind in ("handoff", "plan-critical-review", "implementation-critical-review")},
+            "docs/execution/reflections/done-reflection.md": planted,
+        }
+        self.assertEqual(self.gate_codes(closed), (0, 0))
+        living = {
+            "active register": {".agent/context/known-issues.md": planted},
+            "dated note": {".agent/context/2026-01-01-note.md": planted},
+            "session note": {".agent/context/sessions/done.md": planted},
+            "metrics": {"docs/execution/metrics.md": planted},
+            "approved plan, not executed": {f"{plans}next/task.md": task("approved")},
+            "text of an approved plan": {f"{plans}next/task.md": '---\nstatus: "approved"\n---\n',
+                                         f"{plans}next/implementation-plan.md": planted},
+            "draft plan": {f"{plans}next/task.md": task("draft")},
+            "plan in progress": {f"{plans}next/task.md": task("in_progress")},
+            "plan with no status": {f"{plans}next/task.md": task("")},
+            "status in the body only": {f"{plans}next/task.md": planted + 'status: "complete"\n'},
+            "plan folder with no task": {f"{plans}next/implementation-plan.md": planted},
+            "successor not complete": {f"{plans}a/task.md": task("superseded", "next"),
+                                       f"{plans}next/task.md": '---\nstatus: "approved"\n---\n'},
+            "no successor": {f"{plans}next/task.md": task("superseded")},
+            "slug that starts with a closed slug": {f"{handoffs}done-2-handoff.md": planted},
+            "review with no plan": {f"{handoffs}other-implementation-critical-review.md": planted},
+            "shipped instructions": {"core/AGENTS.md": planted},
+            "shipped context": {"core/.agent/context/current-focus.md": planted},
+            "proposal": {"docs/proposals/idea.md": planted},
+        }
+        for name, files in living.items():
+            with self.subTest(name):
+                self.assertEqual(self.gate_codes({**closed, **files}), (7, 8))
+
+    def test_a_plan_is_closed_only_by_a_clean_yaml_parse(self):
+        """Text that looks like a closed status, and front matter in doubt, close no plan."""
+        planted = "Run `tools/no-such-gate.py`, then read `.agent/docs/no-such-doc.md`.\n"
+        plans, trick = "docs/execution/plans/", 'status: "complete"'
+        old = 'status: "superseded"'
+        done = f'superseded_by: "{plans}done/implementation-plan.md"'
+        closed = {
+            "plain value": "status: complete",
+            "quoted key": '"status": "complete"',
+            "trailing comment": "status: complete  # reviewed",
+            "flow mapping": '{plan: next, status: "complete"}',
+            "text of an open status in a longer value": f"{trick}\nnote: |\n  status: approved",
+            "superseded, plain values": f"status: superseded\n{done}",
+        }
+        in_doubt = {
+            "double-quoted text": f'note: "text\n{trick}\nend"\nstatus: approved',
+            "single-quoted text": f"note: 'text\n{trick}\nend'\nstatus: approved",
+            "block scalar": f"note: |\n  text\n  {trick}\nstatus: approved",
+            "text, and no status": f"note: 'text\n{trick}\nend'",
+            "flow mapping of an open plan": f"{{status: approved, note: 'text\n{trick}\nend'}}",
+            "status of a nested key": f"note:\n  {trick}\nstatus: approved",
+            "status given twice, open last": f"{trick}\nstatus: approved",
+            "status given twice, open first": f"status: approved\n{trick}",
+            "status given twice, one quoted key": f'"status": approved\n{trick}',
+            "status merged from an anchor": f"a: &a\n  {trick}\n<<: *a",
+            "status is a list": "status: [complete]",
+            "broken YAML": f"{trick}\nnote: [",
+            "front matter is a list": f"- {trick}",
+            "second document": f"{trick}\n...\n---  \nstatus: approved",
+            "successor in a text": f"{old}\nnote: 'text\n{done}\nend'\nsuperseded_by: other",
+            "successor is a list": f"{old}\nsuperseded_by: [{plans}done/implementation-plan.md]",
+            "successor given twice": f"{old}\n{done}\nsuperseded_by: other",
+        }
+        cases = {**dict.fromkeys(closed, (0, 0)), **dict.fromkeys(in_doubt, (7, 8))}
+        base = {f"{plans}done/task.md": f"---\n{trick}\n---\n"}
+        for name, front in (closed | in_doubt).items():
+            with self.subTest(name):
+                task = {f"{plans}next/task.md": f"---\n{front}\n---\n{planted}"}
+                self.assertEqual(self.gate_codes({**base, **task}), cases[name])
+        with self.subTest("no end of the front matter"):
+            self.assertEqual(self.gate_codes({f"{plans}next/task.md": f"---\n{trick}\n{planted}"}), (7, 8))
+
+    def test_without_pyyaml_each_plan_is_scanned_and_the_output_says_so(self):
+        task = {"docs/execution/plans/done/task.md": '---\nstatus: "complete"\n---\n`.agent/docs/no-such-doc.md`\n'}
+        output = io.StringIO()
+        refcheck.front_matter_loader.cache_clear()
+        self.addCleanup(refcheck.front_matter_loader.cache_clear)
+        with patch.dict(sys.modules, {"yaml": None}):
+            self.assertEqual(self.gate_codes(task, output)[0], 7)
+        self.assertEqual(output.getvalue().count("PyYAML is not installed"), 1)
+
+    def test_command_line_scan_reads_an_open_plan_that_quotes_a_closed_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "package"
+            shutil.copytree(ROOT, package, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            task = package / "docs/execution/plans/next/task.md"
+            task.parent.mkdir()
+            finding = "UNRESOLVED  docs/execution/plans/next/task.md"
+            for front, found in (("status: complete", False),
+                                 ("note: 'text\nstatus: \"complete\"\nend'\nstatus: approved", True)):
+                with self.subTest(front):
+                    task.write_text(f"---\n{front}\n---\n`.agent/docs/no-such-doc.md`\n", encoding="utf-8")
+                    result = subprocess.run([sys.executable, str(package / "scripts/refcheck.py"), "--all"],
+                                            capture_output=True, text=True, encoding="utf-8")
+                    self.assertEqual(finding in result.stdout, found, result.stdout + result.stderr)
+                    if found:
+                        self.assertEqual(result.returncode, 1)
+
+    def test_only_a_link_is_read_from_the_folder_of_its_document(self):
+        skill, helper = "core/.agent/skills/demo/SKILL.md", "core/.agent/skills/demo/scripts/repair.py"
+        link = "[helper](scripts/repair.py)"
+        cases = {
+            "link to a file of the skill": ({skill: link}, 0),
+            "code span": ({skill: "From the repository root run `scripts/repair.py`."}, 7),
+            "code span beside a good link": ({skill: f"Run `scripts/repair.py` ({link})."}, 7),
+            "link of another skill": ({"core/.agent/skills/other/SKILL.md": link}, 7),
+            "link to a missing file": ({skill: "[helper](scripts/no-such.py)"}, 7),
+            "link that climbs out of an excused tree": (
+                {"docs/a.md": "[helper](scripts/../../core/AGENTS.md)", "core/AGENTS.md": ""}, 7),
+        }
+        for name, (files, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.gate_codes({helper: "", **files})[0], expected)
+
     def test_model_prose_gate_separates_history_from_shipped_context(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -111,6 +252,20 @@ class PackagingTests(unittest.TestCase):
             with self.subTest(hits=hits), patch.object(sanitize, "load_checker", return_value=checker), contextlib.redirect_stdout(io.StringIO()):
                 checker.check.return_value = dict(tier1=hits, errors=[], autogen_drift=[])
                 self.assertEqual(sanitize.verify_model_slugs(ROOT), expected)
+
+    def test_stamp_drift_of_the_shipped_agent_templates_fails(self):
+        """The checker reads stamps only at the root of a project, so core/ is one."""
+        def check(projects, mode, paths=None):
+            stale = [dict(relative=".claude/agents/a.md", code="autogen_drift", detail="old stamp")]
+            return dict(tier1=[], errors=[], autogen_drift=stale if projects == [ROOT / "core"] else [])
+        checker = Mock()
+        checker.RegistryError = RuntimeError
+        checker.check.side_effect = check
+        output = io.StringIO()
+        with patch.object(sanitize, "load_checker", return_value=checker), contextlib.redirect_stdout(output):
+            self.assertEqual(sanitize.verify_model_slugs(ROOT), 5)
+        self.assertIn("core/.claude/agents/a.md: old stamp", output.getvalue())
+        self.assertNotIn("model-slug (tier-1)", output.getvalue())
 
 
 class InstructionTests(unittest.TestCase):

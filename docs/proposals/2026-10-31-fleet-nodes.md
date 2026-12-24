@@ -369,13 +369,15 @@ tests a `send` made while a direct session holds the checkout; it must be refuse
 
 ### 3.6 What gets added to the framework
 
-| Path under `core/` | What |
+This design was superseded, so the first five files were never added to `core/`.
+
+| File under `core/` | What |
 |---|---|
-| `tools/fleet.py` | `doctor`, `place`, `send`, `status`, `collect`, `sync`, `attach`, `snapshot`, plus the human-only `release` and `restore` |
-| `.agent/skills/fleet/SKILL.md` | The contract, in the style of `claude-credits/SKILL.md` |
-| `.agent/skills/fleet/Start-FleetJob.ps1` | Node launcher, built on `CreditsRun.psm1`'s scheduler adapter |
-| `.agent/skills/fleet/Install-FleetNode.ps1` | Idempotent install of section 4, with `-WhatIf` and before/after records |
-| `.agent/docs/node-setup.md` | Human steps, next to `macos-setup.md` |
+| `fleet.py`, a tool | `doctor`, `place`, `send`, `status`, `collect`, `sync`, `attach`, `snapshot`, plus the human-only `release` and `restore` |
+| `SKILL.md` of a `fleet` skill | The contract, in the style of `claude-credits/SKILL.md` |
+| `Start-FleetJob.ps1` of the same skill | Node launcher, built on `CreditsRun.psm1`'s scheduler adapter |
+| `Install-FleetNode.ps1` of the same skill | Idempotent install of section 4, with `-WhatIf` and before/after records |
+| `node-setup.md`, a doc | Human steps, next to `macos-setup.md` |
 | `.agent/workflows/create-plan.md` | Step 0 fills in `placement` when `nodes.yaml` exists; otherwise nothing changes |
 | `.agent/workflows/cli-dispatch.md` | A "where" step after "which agent" |
 | `tools/lanes.py` | Remote card kind, `claim --from <commit>`, journal acceptance of a gate receipt bound by tree ID |
@@ -469,7 +471,7 @@ That adoption is a separate framework-adoption change in av-kit and a prerequisi
 rows. It isn't part of this proposal.
 
 No repo on a node gets an `origin`. Zorivest's gate tools don't read `origin/main`; `commit_gate.py`
-and `tools/deps` call `ls-remote`, so dependency batches stay on <hub host>.
+and its `deps` tool call `ls-remote`, so dependency batches stay on <hub host>.
 
 `launcher.env.json` in each credits store sets `AGENT_MODEL_REGISTRY_HOME=P:/.agent`, because
 scheduled tasks don't see session variables.

@@ -9,7 +9,7 @@ Decisions needed: D-1 and D-2 in section 8.
 
 The orchestrator (<hub host>) reaches a remote host (<member host> is the first) over `ssh` and `git`. The
 existing dispatch, credits and messaging tools run on the host as they do today. There is one new
-tool, `tools/remote.py`, and it has four commands:
+tool, `remote.py` (planned, not built), and it has four commands:
 
 | Command | What it does | New logic |
 |---|---|---|
@@ -238,9 +238,9 @@ An open session on <hub host> keeps working here and sends just the test command
 for rows like H1-2, when the changes usually aren't committed yet.
 
 ```
-python tools/remote.py test <member host> -- uv run pytest tests/ -x --tb=short -q
-python tools/remote.py test <member host> --steps <file with one command per line>
-python tools/remote.py test <member host> --paths <my files> -- <command>
+python remote.py test <member host> -- uv run pytest tests/ -x --tb=short -q
+python remote.py test <member host> --steps <file with one command per line>
+python remote.py test <member host> --paths <my files> -- <command>
 ```
 
 | Step | Where | Command |

@@ -8,8 +8,8 @@ Constraints). Drop a step when the current snapshot no longer supports it.
 
 ## Portal Setup
 
-1. At the bottom of the chat box, open the model picker and choose **Argon** (Gemini 4 Argon;
-   AI Pro or Ultra). Without it, choose Pro.
+1. At the bottom of the chat box, open the model picker and choose **Argon** (AI Pro or
+   Ultra). Without it, choose Pro.
 2. Set the thinking level to **High**; the default is Low.
 3. Choose **Deep Research**. Keep Google Search as a source; add Gmail or Drive only when the
    topic needs them (Ultra visuals are not available with those sources).

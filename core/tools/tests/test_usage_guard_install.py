@@ -101,7 +101,7 @@ OTHER_HOME_ENTRY = {
 SAMPLES = {
     "empty": "{}\n",
     "two_space": (
-        '{\n  "model": "opus",\n  "permissions": {\n'
+        '{\n  "model": "sample",\n  "permissions": {\n'
         '    "allow": [\n      "Bash(ls)"\n    ]\n  }\n}\n'
     ),
     "stop_hook": (
@@ -125,7 +125,7 @@ SAMPLES = {
     + "\n",
     "compact": '{"hooks": {}}',
     "four_space_empty_list": '{\n    "hooks": {\n        "PreToolUse": []\n    }\n}\n',
-    "crlf": '{\r\n  "model": "opus",\r\n  "hooks": {\r\n    "Stop": []\r\n  }\r\n}\r\n',
+    "crlf": '{\r\n  "model": "sample",\r\n  "hooks": {\r\n    "Stop": []\r\n  }\r\n}\r\n',
 }
 
 INVALID = {

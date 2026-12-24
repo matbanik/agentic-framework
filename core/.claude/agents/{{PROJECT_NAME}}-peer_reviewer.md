@@ -6,7 +6,7 @@ effort: high
 tools: Read, Grep, Glob, Bash
 ---
 
-<!-- AUTOGEN: model-registry a7c95972c1e83885aa339873bdbf35cd5a6daf3fb593f0d894f658bbfb80ebfa -->
+<!-- AUTOGEN: model-registry 54658b756b1d086a10931694c9b9e806b9a486c2640c87fd5dbfe31bd4849c1d -->
 <!-- The `model:` key is a stand-in until you instantiate a registry home
      (see `.agent/INSTANTIATE.md`) and run `resolve_model.py sync`. Edit the
      live registry, not this line. The SHA is how the gate notices a binding

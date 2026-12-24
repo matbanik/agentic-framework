@@ -210,16 +210,25 @@ def verify_model_slugs(root: Path) -> int:
     registry_error = getattr(checker, "RegistryError", RuntimeError)
     try:
         report = checker.check(projects=[root], mode="enforce")
+        # The checker reads a stamp only at ``.claude/agents/`` of the project it is
+        # given, and the package ships those files one level down. So ``core/`` is a
+        # second project here, for its stamps alone. A scope that finds no file is an
+        # error of the checker (``paths_matched_nothing``), not a pass.
+        stamped = checker.check(
+            projects=[root / "core"], mode="enforce", paths=[".claude/agents"])
     except registry_error as exc:
         print(f"  VERIFY FAILED:   {exc}")
         return 3
 
-    errors = report.get("errors") or []
+    errors = list(report.get("errors") or [])
+    errors += [e for e in (stamped.get("errors") or []) if e not in errors]
     # Maintainer history is not installed; keep core/.agent context in scope.
     tier1 = [hit for hit in (report.get("tier1") or [])
              if not str(hit.get("relative", "")).replace("\\", "/").startswith(
                  (".agent/context/", "docs/execution/"))]
-    drift = report.get("autogen_drift") or []
+    drift = list(report.get("autogen_drift") or [])
+    drift += [{**hit, "relative": f"core/{hit.get('relative')}"}
+              for hit in (stamped.get("autogen_drift") or [])]
 
     if tier1:
         print(f"  VERIFY FAILED:   model-slug (tier-1): {len(tier1)} hit(s):")
@@ -234,6 +243,8 @@ def verify_model_slugs(root: Path) -> int:
         )
         for hit in drift:
             print(f"      {hit.get('relative')}: {hit.get('detail')}")
+        print("      In this package do not run `sync`: it writes a live `model:` value. "
+              "Write the new SHA in the stamp line only (UPDATE-CHECKLIST.md).")
     if errors:
         print("  VERIFY FAILED:   checker errors:")
         for problem in errors:
@@ -497,7 +508,7 @@ def verify_references(root: Path) -> int:
     except ImportError as exc:
         print(f"  VERIFY FAILED:   refcheck unavailable: {exc}")
         return 7
-    code, failures = refcheck.run_refcheck(refcheck.all_markdown(), report=False)
+    code, failures = refcheck.run_refcheck(refcheck.scanned_markdown(), report=False)
     if code:
         print(f"  VERIFY FAILED:   reference integrity: {len(failures)} failure(s):")
         for line in failures:
@@ -520,7 +531,7 @@ def verify_tool_commands(root: Path) -> int:
     except ImportError as exc:
         print(f"  VERIFY FAILED:   refcheck unavailable: {exc}")
         return 8
-    code, failures = refcheck.run_toolcheck(refcheck.all_markdown(), report=False)
+    code, failures = refcheck.run_toolcheck(refcheck.scanned_markdown(), report=False)
     if code:
         print(f"  VERIFY FAILED:   tool commands: {len(failures)} failure(s):")
         for line in failures:
