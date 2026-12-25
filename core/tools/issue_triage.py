@@ -19,6 +19,10 @@ Usage:
     uv run python tools/issue_triage.py freeze <id> --reason CODE --thaw EVENT
     uv run python tools/issue_triage.py resolve <id> --resolution TEXT [--meu MEU-ID]
     uv run python tools/issue_triage.py note <id> --text TEXT
+    uv run python tools/issue_triage.py classify <id> --category C --priority P
+        [--meu MEU-ID ...] [--reason TEXT]
+    uv run python tools/issue_triage.py unlinked [--json] [--strict]
+        [--registry PATH]
 
 Follows the meu_status.py CLI pattern (argparse + subcommands).
 """
@@ -27,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -39,7 +44,9 @@ from tools.issue_triage.model import (
     DEFAULT_MD_PATH,
     DEFAULT_SSOT_PATH,
     FREEZE_REASONS,
+    VALID_CATEGORIES,
     VALID_COMPONENTS,
+    VALID_PRIORITIES,
     VALID_SEVERITIES,
     VALID_STATUSES,
     IssueTriageError,
@@ -417,6 +424,146 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
     return 1
 
 
+#: The statuses that ``classify`` and ``unlinked`` treat as open.
+OPEN_LIKE_STATUSES = ("open", "in_progress", "workaround", "mitigated")
+
+
+def _meu_digits(value: str) -> str:
+    """The ``classify --meu`` form: ``MEU-`` and digits."""
+    if not re.fullmatch(r"MEU-[0-9]+", value):
+        raise argparse.ArgumentTypeError(f"not MEU-<n>: {value!r}")
+    return value
+
+
+def _cmd_classify(args: argparse.Namespace) -> int:
+    """Set the category and the priority of one open issue; link its MEUs."""
+    data = load(args.yaml)
+    issue = next((i for i in data["issues"] if i["id"] == args.id), None)
+    if issue is None:
+        print(f"ERROR: Issue '{args.id}' not found", file=sys.stderr)
+        return 1
+    if issue["status"] not in OPEN_LIKE_STATUSES:
+        print(f"ERROR: Issue '{args.id}' is {issue['status']}", file=sys.stderr)
+        return 1
+    links = list(issue.get("meu_links") or [])
+    needs_meu = args.category in ("MEU-EXPAND", "BLOCKED")
+    if needs_meu and not args.meu and not links:
+        print(
+            f"ERROR: Issue '{args.id}' needs --meu for {args.category}",
+            file=sys.stderr,
+        )
+        return 1
+    issue["category"] = args.category
+    issue["priority"] = args.priority
+    for meu in args.meu or []:
+        if meu not in links:
+            links.append(meu)
+    if links:
+        issue["meu_links"] = links
+    if args.reason:
+        stamp = f"**{date.today().isoformat()}:** triage: {args.reason}"
+        old = issue.get("notes") or ""
+        issue["notes"] = f"{old}\n\n{stamp}" if old else stamp
+    save(data, args.yaml)
+    print(f"OK: Classified '{args.id}' {args.category} {args.priority}")
+    return 0
+
+
+_MEU_ID = r"MEU-(?:[A-Za-z0-9-]|\.(?=[A-Za-z0-9]))*[A-Za-z0-9]"
+
+
+def _plain_token(token: str) -> str:
+    """The token without sentence dots and without a pair of 1 to 3 underscores."""
+    text = token.rstrip(".")
+    wrap = len(text) - len(text.lstrip("_"))
+    if 1 <= wrap <= 3 and wrap == len(text) - len(text.rstrip("_")):
+        text = text[wrap:-wrap].rstrip(".")
+    return text
+
+
+def _row_names(line: str, extra: str, known: set[str]) -> list[str]:
+    """What the whole tokens of a line name, once each, in line order.
+
+    A token is a run of letters, digits, "_", "-", "." and the characters in
+    extra. A token that is a known id as written names that id only.
+    """
+    # A path can hold a space; the spaces around a cell are not part of it.
+    tokens = [t.strip() for t in re.findall(rf"[\w.\-{re.escape(extra)}]+", line)]
+    return list(dict.fromkeys(t if t in known else _plain_token(t) for t in tokens))
+
+
+def _registry_meus(path: Path, ids: list[str], known: set[str]) -> dict[str, list[str]]:
+    """For each id that a registry table line names, the MEU ids on those lines."""
+    # A discovered id is a path and a line: its own marks are part of its token.
+    extras = {i: "".join(sorted(set(re.sub(r"[\w.\-]", "", i)))) for i in ids}
+    found: dict[str, list[str]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("|") or "MEU-" not in line:
+            continue
+        names = {e: set(_row_names(line, e, known)) for e in set(extras.values())}
+        meus = [n for n in _row_names(line, "", known) if re.fullmatch(_MEU_ID, n)]
+        for ident in ids:
+            if ident in names[extras[ident]]:
+                linked = found.setdefault(ident, [])
+                linked += [meu for meu in meus if meu not in linked]
+    return found
+
+
+def _cmd_unlinked(args: argparse.Namespace) -> int:
+    """List the open issues with no MEU link. This verb writes nothing."""
+    data = load(args.yaml)
+    issues = [
+        issue
+        for issue in data["issues"]
+        if issue["status"] in OPEN_LIKE_STATUSES and not issue.get("meu_links")
+    ]
+    untriaged = sum(1 for i in issues if not i.get("category") or not i.get("priority"))
+    named: dict[str, list[str]] = {}
+    registry_named = None
+    if args.registry is not None:
+        if not args.registry.is_file():
+            print(f"ERROR: registry not found: {args.registry}", file=sys.stderr)
+            return 1
+        every_id = {i["id"] for i in data["issues"]}
+        named = _registry_meus(args.registry, [i["id"] for i in issues], every_id)
+        registry_named = len(named)
+    if args.json:
+        entries = [
+            {
+                "id": i["id"],
+                "severity": i["severity"],
+                "component": i["component"],
+                "category": i.get("category"),
+                "priority": i.get("priority"),
+                "registry_meus": named.get(i["id"], []),
+            }
+            for i in issues
+        ]
+        report = {
+            "schema": "ki-unlinked/1",
+            "total": len(issues),
+            "untriaged": untriaged,
+            "registry_named": registry_named,
+            "issues": entries,
+        }
+        print(json.dumps(report, indent=2))
+    else:
+        for i in issues:
+            columns = (
+                i["id"],
+                i["severity"],
+                i["component"],
+                i.get("category") or "-",
+                i.get("priority") or "-",
+            )
+            print("\t".join(columns))
+        summary = f"unlinked total={len(issues)} untriaged={untriaged}"
+        if registry_named is not None:
+            summary += f" registry_named={registry_named}"
+        print(summary)
+    return 1 if args.strict and untriaged else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = argparse.ArgumentParser(
@@ -573,6 +720,38 @@ def main(argv: list[str] | None = None) -> int:
     note_parser.add_argument("id", help="Issue ID to note")
     note_parser.add_argument("--text", required=True, help="Note text")
 
+    classify_parser = sub.add_parser(
+        "classify", help="Set the category and priority of an open issue"
+    )
+    classify_parser.add_argument("id", help="Issue ID to classify")
+    classify_parser.add_argument(
+        "--category",
+        required=True,
+        choices=sorted(VALID_CATEGORIES - {"CLOSE", "DESIGN-DECISION"}),
+        help="Triage category",
+    )
+    classify_parser.add_argument(
+        "--priority",
+        required=True,
+        choices=sorted(VALID_PRIORITIES),
+        help="Priority",
+    )
+    classify_parser.add_argument(
+        "--meu", action="append", type=_meu_digits, help="MEU id to link"
+    )
+    classify_parser.add_argument("--reason", help="Triage reason for the notes")
+
+    unlinked_parser = sub.add_parser(
+        "unlinked", help="List the open issues with no MEU link"
+    )
+    unlinked_parser.add_argument("--json", action="store_true", help="JSON output")
+    unlinked_parser.add_argument(
+        "--strict", action="store_true", help="Exit 1 when one is untriaged"
+    )
+    unlinked_parser.add_argument(
+        "--registry", type=Path, help="MEU registry to search for the ids"
+    )
+
     args = parser.parse_args(argv)
 
     handlers = {
@@ -591,6 +770,8 @@ def main(argv: list[str] | None = None) -> int:
         "resolve": _cmd_resolve,
         "note": _cmd_note,
         "freeze": _cmd_freeze,
+        "classify": _cmd_classify,
+        "unlinked": _cmd_unlinked,
     }
 
     handler = handlers.get(args.command)

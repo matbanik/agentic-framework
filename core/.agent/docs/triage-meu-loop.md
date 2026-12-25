@@ -121,7 +121,7 @@ After execution, handoff, and independent review, closeout writes a reflection w
 
 - `.agent/skills/issue-triage/SKILL.md` → `tools/issue_triage.py`
   - Subcommands: `stats`, `list`, `get`, `add`, `verify`, `render`, `migrate`, `bucket`,
-    `triage`, `discover`, `promote`, `dismiss`, `freeze`, `note`
+    `triage`, `discover`, `promote`, `dismiss`, `freeze`, `note`, `classify`, `unlinked`
 - `.agent/skills/meu-status/SKILL.md` → `tools/meu_status.py`
 - Workflows: `issue-triage.md`, `session-grouping.md`, `next-project.md`, `create-plan.md`, `session-meta-review.md`
 - Narrative: `issue-lifecycle-guide.md`

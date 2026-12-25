@@ -61,6 +61,10 @@ uv run python tools/issue_triage.py render --include-candidates      # Render wi
 uv run python tools/issue_triage.py resolve <ID> --resolution <TEXT> [--meu <MEU-ID>]  # Close an issue: status resolved, the resolution text and today's resolved date (--meu appends a meu_links entry); the lane integrator's ki-close request runs this verb
 uv run python tools/issue_triage.py freeze <ID> --reason <CODE> --thaw <EVENT>  # Freeze an open or candidate record (the ladder, `.agent/docs/freeze-ladder.md`)
 uv run python tools/issue_triage.py note <ID> --text <TEXT>          # Add a dated note; refused for a resolved or dismissed record
+uv run python tools/issue_triage.py classify <ID> --category <CATEGORY> --priority <PRIORITY> [--meu <MEU-ID>] [--reason <TEXT>]  # Set category and priority of an open issue (--meu takes MEU- and digits); writes known-issues.yaml, so run `render` after
+uv run python tools/issue_triage.py unlinked                         # Open issues with no MEU link; writes nothing
+uv run python tools/issue_triage.py unlinked --json                  # The same list (machine)
+uv run python tools/issue_triage.py unlinked --strict --registry .agent/context/meu-registry.md  # Exit 1 when one is untriaged; also count the ids that the registry names
 
 # Session wait (one wait script, named conditions)
 uv run python tools/session_wait.py check --cond plan_done:<plan> --cond lanes_free   # One line: hold, or each reason why not
