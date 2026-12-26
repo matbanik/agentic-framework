@@ -60,6 +60,7 @@ recopy of this package. How to copy, fill, compile, and check: `.agent/INSTANTIA
 - `artifact-naming.md` — Date-based naming convention reference for handoffs, reviews, and reflections (relocated out of AGENTS.md).
 - `code-quality.md` — Tiered code-quality standards (Maximum vs. Balanced tiers) with detailed examples and forbidden patterns.
 - `testing-strategy.md` — Test pyramid, fixtures, coverage targets, and E2E wave-activation rules.
+- `second-computer-test-runs.md` — Six lessons and the run steps for a long test on a second computer: early real run, worker count, run files, tool check, clean-up and the repeat on the main computer. The numbers in it are examples from one project.
 - `verification-principles.md` — When a check is evidence and when it only looks like evidence: 15 numbered principles (V1–V5, V13, V25, V30–V32, V41–V45), each distilled from a gate that reported success while the thing it guarded was broken. Numbering is deliberately non-contiguous and must stay stable — `GUARDRAILS.md` SIGN 1 cites **V4**, and `tools/Invoke-CodexDispatch.ps1` plus `tools/tests/Test-GetPhysicalPath.ps1` cite **V31**.
 - `emerging-standards.md` — Living registry of mandatory implementation standards discovered during development sessions, enforced during plan/execution critical review.
 - `commands.md` — Operational reference: quick validation/dev/scaffold commands, skills index, MCP servers, and RTK usage.
