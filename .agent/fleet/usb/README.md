@@ -92,6 +92,26 @@ running after the account signs out. It installs RustDesk from the drive when th
 skips it when it has none. Unattended access works best in an Xorg (X11) session: stable RustDesk limits it
 in a Wayland session (known issue `FLEET-RUSTDESK-WAYLAND`).
 
+**SteamOS (Steam Deck).** SteamOS is based on Arch Linux, with a system partition that is read-only and is
+replaced by each update. Press the **Steam** button, then choose **Power > Switch to Desktop**. **Steam + X** opens
+the on-screen keyboard; a USB keyboard is easier. Plug in the drive, open it once in the file manager (Dolphin) so
+that it is mounted, then open **Konsole** and run:
+
+```text
+bash /run/media/deck/<drive>/fleet-usb/setup-unix.sh
+```
+
+The account `deck` starts without a password, and `sudo` needs one. The script then runs `passwd` first, so choose a
+password and keep it. The setup turns on the SSH server that SteamOS already has. It installs no system package and
+no RustDesk; to use it, install the Flathub build from Discover and set the ID server, the key
+and a permanent password in its settings (`--password` does not work in this build). RustDesk answers only while it is
+open in Desktop Mode. KDE asks at the Deck before it shares the screen; to allow it in advance, run
+`flatpak permission-set kde-authorized remote-desktop com.rustdesk.RustDesk yes`, and to undo that,
+`flatpak permission-remove kde-authorized remote-desktop com.rustdesk.RustDesk`. The `sudo` rule is in `/etc/sudoers.d/zz-fleet-agent`,
+the PATH of SSH sessions is in `/etc/ssh/sshd_config.d/10-fleet-tools.conf`, and
+`/etc/atomic-update.conf.d/fleet-agent.conf` makes a SteamOS update keep both. The hub cannot reach a Deck that
+sleeps, so set its sleep times in Desktop Mode and in Gaming Mode to fit your use.
+
 If a double-click does nothing, run the script from a terminal instead. On macOS and Linux, run it with plain
 `bash`, as the account. The script asks for root itself, so do not put `sudo` in front.
 
@@ -156,6 +176,10 @@ and `/Applications/RustDesk.app`. Remove the lines between `# >>> fleet-usb tool
 **Linux.** Remove the hub's line from `~/.ssh/authorized_keys`, then delete `/etc/sudoers.d/fleet-agent`. Stop the
 SSH service. Remove RustDesk with `sudo apt remove rustdesk` (or `sudo dnf remove rustdesk`), and delete the
 links in `/usr/local/bin` that point into `~/.local/bin`.
+
+**SteamOS.** Remove the hub's line from `~/.ssh/authorized_keys`. Delete `/etc/sudoers.d/zz-fleet-agent`,
+`/etc/ssh/sshd_config.d/10-fleet-tools.conf` and `/etc/atomic-update.conf.d/fleet-agent.conf`, then run
+`sudo systemctl disable --now sshd`. Remove RustDesk with `flatpak uninstall com.rustdesk.RustDesk`.
 
 **Claude Code and Codex.** These stay installed. Each tool's documentation covers its uninstall.
 

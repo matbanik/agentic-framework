@@ -18,6 +18,7 @@
 # pending while the send runs, then sent or failed; the exit code comes from ok only, never from the send.
 # Each step ends ok, failed or skipped, and a failed step does not stop the steps after it. The script holds no
 # hosts or credentials, and repeating it changes nothing. It keeps to bash 3.2, which macOS ships.
+# SteamOS (a Steam Deck) is a Linux of its own kind here: is_steamos marks each place where it differs.
 # FLEET_ROOT, empty on a member, is put in front of every system path; the tests set it to a temp folder.
 # FLEET_TOOL_PATH, empty on a member, replaces the folders in which the elevators and visudo are looked for.
 set -euo pipefail
@@ -279,6 +280,23 @@ find_tool() {
     return 1
 }
 
+# SteamOS, the system of a Steam Deck. Its system partition is read-only, /usr/local included, and each update
+# replaces it, so nothing is installed with a package manager. /home and /opt can be written and stay. A changed file
+# in /etc stays through an update only when the system's keep list or a file in /etc/atomic-update.conf.d names it.
+is_steamos() { [ "$os" = linux ] && grep -qsxE 'ID="?steamos"?' "${FLEET_ROOT:-}/etc/os-release"; }
+
+# Writes file $1 from stdin as root with mode $2, only when it differs. Its folder is made when it is missing.
+put_file() {
+    local dest=$1 mode=$2 tmp rc=0
+    tmp=$(mktemp)
+    cat > "$tmp"
+    if ! cmp -s "$tmp" "$dest"; then
+        run install -d -m 755 "${dest%/*}" && run install -m "$mode" -o root -g "$(id -gn root)" "$tmp" "$dest" || rc=$?
+    fi
+    rm -f "$tmp"
+    return "$rc"
+}
+
 # The name of the account with user id $1, or nothing.
 account_of_uid() {
     case $os in
@@ -337,7 +355,14 @@ step_account() {
 
 # apt waits up to 10 minutes for its lock, which Ubuntu's updater holds while it installs updates.
 step_packages() {
+    local t missing=""
     [ "$os" = linux ] || skip "not on $os"
+    if is_steamos; then
+        for t in sshd curl git python3; do find_tool "$t" >/dev/null || missing+=" $t"; done
+        [ -z "$missing" ] || fail "this SteamOS image does not have:$missing"
+        note "SteamOS has sshd curl git python3"
+        return 0
+    fi
     # git and python3 come with the system packages: the hub's agent needs both on every member.
     if find_tool apt-get >/dev/null; then
         export DEBIAN_FRONTEND=noninteractive
@@ -412,8 +437,22 @@ step_hub_key() {
 }
 
 # Full access: sudo without a password, for this account only. visudo checks the line before it is installed.
+# sudo reads the files of sudoers.d in the order of their names, and the last line that fits wins. SteamOS has a file
+# "wheel" whose rule asks for a password, so the file for SteamOS has a name that comes after it.
 step_admin_rights() {
-    local sudoers="${FLEET_ROOT:-}/etc/sudoers.d/fleet-agent" line tmp rc=0 visudo
+    if ! is_steamos; then install_sudoers fleet-agent; return; fi
+    install_sudoers zz-fleet-agent
+    put_file "${FLEET_ROOT:-}/etc/atomic-update.conf.d/fleet-agent.conf" 644 <<'KEEP'
+# Files of the fleet USB setup that a SteamOS update keeps.
+/etc/sudoers.d/zz-fleet-agent
+/etc/ssh/sshd_config.d/10-fleet-tools.conf
+KEEP
+    # -k: a password that was typed a moment ago does not count.
+    account_run sudo -k -n true >/dev/null 2>&1 || fail "sudo still asks for a password: another file in /etc/sudoers.d wins"
+}
+
+install_sudoers() {
+    local sudoers="${FLEET_ROOT:-}/etc/sudoers.d/$1" line tmp rc=0 visudo
     line="$user ALL=(ALL) NOPASSWD: ALL"
     if [ -f "$sudoers" ] && grep -qxF "$line" "$sudoers"; then note "already there"; return 0; fi
     # Ubuntu with sudo-rs names the check visudo.ws, beside the sudo.ws of the old sudo.
@@ -489,6 +528,7 @@ step_homebrew() {
 
 # Linux: snap when the system has it, else the tarball of the latest release, put in /opt/microsoft/powershell/7
 # and linked at /usr/local/bin/pwsh. The snap link is made too, because /snap/bin is not on the PATH of an ssh command.
+# On SteamOS the link goes into the account's ~/.local/bin, beside the other tools.
 pwsh_linux() {
     local snap_pwsh="${FLEET_ROOT:-}/snap/bin/pwsh" link="${FLEET_ROOT:-}/usr/local/bin/pwsh"
     local arch ver url dir tmp
@@ -499,6 +539,10 @@ pwsh_linux() {
         return 0
     fi
     if has_cli pwsh; then note "already installed"; return 0; fi
+    if is_steamos; then
+        account_run mkdir -p "$home/.local/bin"
+        link="$home/.local/bin/pwsh"
+    fi
     if find_tool snap >/dev/null; then
         say "Installing PowerShell with snap..."
         if run snap install powershell --classic && [ -x "$snap_pwsh" ]; then
@@ -551,12 +595,26 @@ step_pwsh() {
 # ~/.zshenv, which zsh reads for every shell, puts those folders and Homebrew's on PATH.
 tool_links_linux() {
     local dir="${FLEET_ROOT:-}/usr/local/bin" t made="" left=""
+    if is_steamos; then tool_links_steamos; return; fi
     for t in claude codex uv uvx; do
         [ -x "$home/.local/bin/$t" ] || continue
         if link_tool "$dir/$t" "$home/.local/bin/$t"; then made+=" $t"; else left+=" /usr/local/bin/$t"; fi
     done
     if [ -z "$made$left" ]; then note "no tools to link"; return 0; fi
     note "linked:${made:- none}${left:+; left alone, another file is there:$left}"
+}
+
+# SteamOS: /usr/local/bin cannot be written, so the SSH server puts ~/.local/bin on the PATH of its sessions.
+tool_links_steamos() {
+    local conf="${FLEET_ROOT:-}/etc/ssh/sshd_config.d/10-fleet-tools.conf" sshd
+    sshd=$(find_tool sshd) || fail "no sshd"
+    put_file "$conf" 644 <<CONF
+# Written by the fleet USB setup: an ssh command finds the tools in ~/.local/bin.
+SetEnv PATH=$home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/bin
+CONF
+    if ! "$sshd" -t >/dev/null 2>&1; then rm -f "$conf"; fail "sshd refused the PATH line; removed it"; fi
+    run systemctl reload sshd >/dev/null
+    note "~/.local/bin is on the PATH of ssh sessions"
 }
 
 zshenv_block() {
@@ -959,6 +1017,7 @@ step_rustdesk() {
     set_var session_type "$(rd_session_type)"
     [ -f "$usb/rustdesk.txt" ] || skip "no server configured"
     [ -r "$usb/rustdesk.txt" ] || fail "rustdesk.txt cannot be read"
+    if is_steamos; then skip "on SteamOS, install RustDesk by hand from Discover (Flatpak)"; fi
     rd_read_file
     [ -n "$rd_version" ] || fail "rustdesk.txt holds no valid version line"
     [ -n "$rd_host" ] || fail "rustdesk.txt holds no valid host line"
@@ -1090,6 +1149,19 @@ own_final_record() {
     [ -f "$file" ] && grep -qxF "  \"run_id\": \"$run_id\"," "$file" && grep -qxF '  "final": true,' "$file"
 }
 
+# A Steam Deck's account starts without a password, and sudo refuses such an account. True when it has one, or when
+# passwd does not say; else the human chooses one here.
+steamos_password() {
+    has_password && return 0
+    say "$account has no password yet, and sudo needs one. Choose a password for $account now."
+    passwd || true
+    has_password
+}
+has_password() {
+    case "$(passwd -S "$account" 2>/dev/null | awk '{print $2}')" in NP | L) return 1 ;; esac
+    return 0
+}
+
 # Runs this script again as root through the first elevator that works, and ends the run itself when the elevated
 # run left a final record of its own. Otherwise it returns with the elevate step failed, and finalize writes
 # the record.
@@ -1100,6 +1172,8 @@ elevate_and_wait() {
     repair_sudo
     if [ -z "$account" ] || [ "$account" = root ] || ! [[ $account =~ $user_re ]]; then
         detail="elevation failed: no account to set up (run it with bash from the account the agent will use)"
+    elif is_steamos && ! steamos_password; then
+        detail="elevation failed: $account has no password. Set one with the command passwd, then run this again"
     else
         for tool in sudo sudo-rs sudo.ws pkexec; do
             path=$(find_tool "$tool") || continue
@@ -1262,7 +1336,11 @@ main() {
         *) say "this script covers macOS and Linux only"; exit 1 ;;
     esac
     case $os in
-        linux) raw="$(hostname -s 2>/dev/null || true)" ;;
+        linux)
+            raw="$(hostname -s 2>/dev/null || true)"
+            # SteamOS has no hostname command.
+            if [ -z "$raw" ]; then raw="$(uname -n)"; raw=${raw%%.*}; fi
+            ;;
         macos) raw="$(scutil --get LocalHostName 2>/dev/null || true)" ;;
     esac
     name="$(name_rule "$raw")"

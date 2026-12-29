@@ -2798,3 +2798,169 @@ def test_ac21_render_check_passes_on_the_pair():
                            "render", "--check"], capture_output=True, text=True, encoding="utf-8", env=env, cwd=REPO, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "up-to-date" in proc.stdout
+
+
+# ----------------------------------------------------------------------------------------------- SteamOS
+# SteamOS has a system partition that is read-only and is replaced by each update, a sudoers rule for the group wheel
+# that asks for a password, and an account that starts without one.
+
+PASSWD = ('case "$1" in -S) echo "$2 $(cat "$STUB_PW") 2026-12-01 0 99999 7 -1";; '
+          '"") [ -n "${STUB_PW_KEEP:-}" ] || echo P > "$STUB_PW";; esac')
+
+
+@pytest.fixture
+def deck(linux: Prereq) -> Prereq:
+    (linux.kit.root / "etc").mkdir(exist_ok=True)
+    (linux.kit.root / "etc" / "os-release").write_text('NAME="SteamOS"\nID=steamos\nID_LIKE=arch\n', encoding="ascii",
+                                                       newline="\n")
+    linux.kit.bodies.pop("apt-get")
+    linux.kit.bodies["sshd"] = "exit 0"
+    return linux
+
+
+def pw_env(kit: Kit, state: str) -> dict:
+    file = kit.tmp / "pw"
+    file.write_text(state + "\n", encoding="ascii", newline="\n")
+    kit.bodies["passwd"] = PASSWD
+    return {"STUB_PW": msys(file)}
+
+
+def test_steamos_run_ends_ok_and_installs_no_system_package(deck: Prereq):
+    deck.kit.bodies["pacman"] = "exit 0"
+    proc = deck.run()
+    assert proc.returncode == 0, output(proc)
+    record = deck.kit.record()
+    assert record["ok"] is True and record["final"] is True, record
+    assert status(record, "packages")["status"] == "ok"
+    assert not lines_with(deck.kit, "pacman")
+
+
+def test_steamos_names_the_tools_that_its_image_does_not_have(deck: Prereq):
+    deck.kit.bodies.pop("git")
+    deck.kit.bodies.pop("sshd")
+    proc = deck.run()
+    assert proc.returncode != 0
+    step = status(deck.kit.record(), "packages")
+    assert step["status"] == "failed" and "sshd git" in step["detail"], step
+
+
+def test_steamos_sudoers_file_sorts_after_the_wheel_file_and_is_tried(deck: Prereq):
+    proc = deck.run()
+    assert proc.returncode == 0, output(proc)
+    folder = deck.kit.root / "etc" / "sudoers.d"
+    assert [p.name for p in folder.iterdir()] == ["zz-fleet-agent"]
+    assert sorted(["zz-fleet-agent", "wheel", "sudo", "no-fqdn"])[-1] == "zz-fleet-agent"
+    assert f"{ACCOUNT} ALL=(ALL) NOPASSWD: ALL" in (folder / "zz-fleet-agent").read_text(encoding="ascii")
+    assert "sudo -k -n true" in log_lines(deck.kit)
+
+
+def test_steamos_admin_rights_fail_when_sudo_still_asks_for_a_password(deck: Prereq):
+    deck.kit.bodies["sudo"] = "exit 1"
+    proc = deck.run()
+    assert proc.returncode != 0
+    step = status(deck.kit.record(), "admin_rights")
+    assert step["status"] == "failed" and "still asks for a password" in step["detail"], step
+
+
+def test_steamos_keeps_the_two_files_across_an_update(deck: Prereq):
+    proc = deck.run()
+    assert proc.returncode == 0, output(proc)
+    etc = deck.kit.root / "etc"
+    kept = (etc / "atomic-update.conf.d" / "fleet-agent.conf").read_text(encoding="ascii").split("\n")
+    # The updater matches each line as an rsync pattern: only a path, with no root prefix of the tests.
+    paths = [line for line in kept if line and not line.startswith("#")]
+    assert paths == ["/etc/sudoers.d/zz-fleet-agent", "/etc/ssh/sshd_config.d/10-fleet-tools.conf"]
+    for path in paths:
+        assert (deck.kit.root / path[1:]).is_file(), path
+
+
+def test_steamos_puts_the_tools_on_the_path_of_an_ssh_command_and_leaves_usr_local_alone(deck: Prereq):
+    proc = deck.run()
+    assert proc.returncode == 0, output(proc)
+    conf = (deck.kit.root / "etc" / "ssh" / "sshd_config.d" / "10-fleet-tools.conf").read_text(encoding="ascii")
+    assert f"SetEnv PATH={msys(deck.home_bin)}:/usr/local/sbin:/usr/local/bin:/usr/bin" in conf.split("\n")
+    assert not deck.local_bin.exists()
+    lines = log_lines(deck.kit)
+    assert "sshd -t" in lines and "systemctl reload sshd" in lines
+    target = deck.kit.root / "opt" / "microsoft" / "powershell" / "7" / "pwsh"
+    link = deck.home_bin / "pwsh"
+    assert link.is_symlink() and link.resolve() == target.resolve()
+    assert deck.kit.record()["tools"]["pwsh"] == VERSIONS["pwsh"]
+
+
+def test_steamos_removes_the_ssh_file_that_sshd_refuses(deck: Prereq):
+    deck.kit.bodies["sshd"] = 'case "$1" in -t) exit 1;; esac'
+    proc = deck.run()
+    assert proc.returncode != 0
+    assert status(deck.kit.record(), "tool_links")["status"] == "failed"
+    assert not (deck.kit.root / "etc" / "ssh" / "sshd_config.d" / "10-fleet-tools.conf").exists()
+    assert "systemctl reload sshd" not in log_lines(deck.kit)
+
+
+def test_steamos_skips_rustdesk(deck: Prereq):
+    rd = Rd(deck)
+    deck.kit.bodies.pop("apt-get")
+    rd.write_drive()
+    proc = deck.run(**rd.env)
+    assert proc.returncode == 0, output(proc)
+    record = deck.kit.record()
+    step = status(record, "rustdesk")
+    assert step["status"] == "skipped" and "SteamOS" in step["detail"], step
+    assert record["gui"] is True and record["ok"] is True
+
+
+def test_steamos_a_second_run_changes_nothing(deck: Prereq):
+    def files() -> dict:
+        return {p.relative_to(deck.kit.root).as_posix(): p.read_bytes()
+                for p in sorted((deck.kit.root / "etc").rglob("*")) if p.is_file()}
+    assert deck.run().returncode == 0
+    before = files()
+    proc = deck.run()
+    assert proc.returncode == 0, output(proc)
+    assert files() == before
+
+
+@pytest.mark.parametrize("state, asked", [("NP", True), ("P", False)])
+def test_steamos_an_account_without_a_password_sets_one_before_sudo(deck: Prereq, state: str, asked: bool):
+    set_elevators(deck.kit, {"sudo": 'case "$1" in bash) STUB_UID=0 "$@";; esac'})
+    env = pw_env(deck.kit, state)
+    proc = deck.run(STUB_UID="1000", SUDO_USER="", **env)
+    assert proc.returncode == 0, output(proc)
+    lines = [line.rstrip() for line in log_lines(deck.kit)]
+    assert ("passwd" in lines) is asked, lines
+    if asked:
+        first_sudo = next(i for i, line in enumerate(lines) if line.startswith("sudo bash"))
+        assert lines.index("passwd") < first_sudo
+
+
+def test_steamos_without_a_password_the_run_stops_and_says_so(deck: Prereq):
+    set_elevators(deck.kit, {"sudo": 'STUB_UID=0 "$@"'})
+    env = pw_env(deck.kit, "NP")
+    proc = deck.run(STUB_UID="1000", SUDO_USER="", STUB_PW_KEEP="1", **env)
+    assert proc.returncode != 0
+    step = status(deck.kit.record(), "elevate")
+    assert step["status"] == "failed" and "has no password" in step["detail"] and "passwd" in step["detail"], step
+    assert not [line for line in log_lines(deck.kit) if line.startswith("sudo bash")]
+
+
+def test_other_linux_systems_keep_their_sudoers_name_and_get_no_steamos_file(linux: Prereq):
+    proc = linux.run()
+    assert proc.returncode == 0, output(proc)
+    etc = linux.kit.root / "etc"
+    assert (etc / "sudoers.d" / "fleet-agent").is_file()
+    assert not (etc / "atomic-update.conf.d").exists() and not (etc / "ssh" / "sshd_config.d").exists()
+
+
+def test_the_readme_covers_steamos():
+    text = doc(USB / "README.md")
+    for needle in ("SteamOS", "Switch to Desktop", "passwd", "/run/media/deck/", "zz-fleet-agent"):
+        assert needle in text, needle
+
+
+@pytest.mark.parametrize("hostname", ["exit 127", "exit 0"])
+def test_steamos_name_comes_from_uname_when_hostname_gives_none(deck: Prereq, hostname: str):
+    deck.kit.bodies["hostname"] = hostname
+    deck.kit.bodies["uname"] = 'case "$1" in -n) echo SteamDeck.lan ;; -m) echo x86_64 ;; *) echo Linux ;; esac'
+    proc = deck.run()
+    assert proc.returncode == 0, output(proc)
+    assert [p.name for p in (deck.kit.drive / "members").glob("*.json")] == ["steamdeck.json"]
